@@ -1,0 +1,95 @@
+# gitleaks.yml — org-wide secret-leak gate (MIR-2703).
+#
+# Runs the free, MIT-licensed gitleaks binary (pinned version + checksum, see
+# scripts/install-gitleaks.sh) over the commits a PR or push adds. It does NOT
+# use gitleaks/gitleaks-action, which needs a paid licence for organizations.
+# Findings are always redacted; the job fails on any finding. See
+# docs/gitleaks.md for the allowlist format, the org ruleset and rollback.
+#
+# One file, three ways to run it:
+#   * as an org-ruleset "required workflow" (fires on pull_request only),
+#   * called from a repo's own workflow:
+#       jobs:
+#         gitleaks:
+#           permissions: { contents: read }
+#           uses: miriel-ai/autodev-workflows/.github/workflows/gitleaks.yml@v1
+#   * directly in this repo.
+#
+# What gets scanned follows the event:
+#   pull_request                  base..head of the PR
+#   push (default branch only)    before..after of the push
+#   schedule / workflow_dispatch  the full history, every ref
+#
+# The scripts come from the commit of THIS workflow file (job.workflow_sha),
+# so a caller pinned to a tag or SHA runs the matching scripts.
+
+name: Gitleaks secret scan
+
+on:
+  pull_request:
+  push:
+  schedule:
+    - cron: "17 5 * * 1" # weekly full-history scan, Mondays 05:17 UTC
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Pushes only matter on the default branch; PRs cover everything else.
+    if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch
+    steps:
+      - name: Check out the repository (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the scan scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository || 'miriel-ai/autodev-workflows' }}
+          ref: ${{ job.workflow_sha || 'main' }}
+          path: .gitleaks-tooling
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: |
+          bash .gitleaks-tooling/scripts/install-gitleaks.sh "$RUNNER_TEMP/gitleaks-bin"
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+
+      - name: Scan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
+        run: |
+          case "$EVENT_NAME" in
+            pull_request)
+              args=(--mode pr --base "$PR_BASE_SHA" --head "$PR_HEAD_SHA") ;;
+            push)
+              args=(--mode push --base "$PUSH_BEFORE_SHA" --head "$PUSH_AFTER_SHA") ;;
+            schedule|workflow_dispatch)
+              args=(--mode full) ;;
+            *)
+              echo "gitleaks: unsupported event '$EVENT_NAME'" >&2; exit 2 ;;
+          esac
+          bash .gitleaks-tooling/scripts/gitleaks-scan.sh "${args[@]}" \
+            --report "$RUNNER_TEMP/gitleaks-report.json"
+
+      - name: Upload the redacted report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gitleaks-report
+          path: ${{ runner.temp }}/gitleaks-report.json
+          if-no-files-found: ignore
+          retention-days: 14
