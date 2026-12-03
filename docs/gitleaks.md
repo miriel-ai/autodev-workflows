@@ -12,6 +12,7 @@ licence for organizations).
 | Pinned, checksum-verified install | `scripts/install-gitleaks.sh` |
 | Scan logic | `scripts/gitleaks-scan.sh` |
 | Report sanitizer and summary | `scripts/gitleaks-report.py` |
+| PR-mode config check | `scripts/gitleaks-config-check.py` |
 | Tests | `scripts/tests/test-gitleaks.sh` |
 
 ## Installing the workflow files (one-time, by a person)
@@ -80,6 +81,10 @@ artifact) as a line in `.gitleaksignore`.
 and its allowlist: first merge a PR that only adds the allowlist entry, then add
 the fixture. (On pushes and scheduled scans the checked-out, already-reviewed
 copy is used.) The scan prints a note when a PR edits either file.
+
+On pull requests, `[extend] path` and `[extend] url` are **rejected** (exit 2 with an
+explanation): gitleaks would load that file from the PR's checkout, so the PR could
+edit it. Keep the allowlist inside `.gitleaks.toml` itself.
 
 If you never need an allowlist, you need no file: the defaults apply.
 

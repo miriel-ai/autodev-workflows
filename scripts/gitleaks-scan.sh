@@ -108,6 +108,8 @@ have_config=0
 if [ "$mode" = "pr" ]; then
   if git -C "$repo" cat-file -e "${base}:.gitleaks.toml" 2>/dev/null; then
     git -C "$repo" show "${base}:.gitleaks.toml" > "$config"; have_config=1
+    cc=0; python3 "$here/gitleaks-config-check.py" "$config" || cc=$?
+    [ "$cc" -eq 0 ] || die "refusing the base branch's .gitleaks.toml in pr mode (see above)"
   fi
   if git -C "$repo" cat-file -e "${base}:.gitleaksignore" 2>/dev/null; then
     git -C "$repo" show "${base}:.gitleaksignore" > "$ignore_dir/.gitleaksignore"
@@ -153,14 +155,19 @@ rc=0
   --log-opts "$log_opts" \
   "$scan_repo" || rc=$?
 
+# gitleaks can write a partial, unsanitized report when it errors. Never leave
+# that behind for the workflow to upload.
 if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
+  rm -f "$report"
   die "gitleaks failed to run (exit $rc); treating the scan as failed"
 fi
 [ -f "$report" ] || die "gitleaks wrote no report"
+# (a report file that is not valid JSON is removed below, too)
 
 rrc=0
 python3 "$here/gitleaks-report.py" "$report" || rrc=$?
 if [ "$rrc" -eq 2 ]; then
+  rm -f "$report"
   die "could not process the gitleaks report"
 fi
 if [ "$rc" -eq 2 ] || [ "$rrc" -eq 1 ]; then

@@ -138,7 +138,15 @@ fp="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[0]["Fingerp
 commit "$r" .gitleaksignore "$fp" "ignore my own leak by fingerprint"
 run --mode pr --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tmp/rep7b.json"
 check "PR cannot self-ignore via .gitleaksignore either" 1 "$rc"
-run --mode push --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tmp/rep7c.json"
+# Fingerprint ignore, in isolation (no path allowlist): scan the fixture commit, take its
+# fingerprint, add it to .gitleaksignore; a push scan then passes only because of it.
+r="$tmp/r7d"; new_repo "$r"; base="$(sha "$r" HEAD)"
+commit "$r" testdata/fixture.txt "$(leak_line)"
+run --mode push --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tmp/rep7d.json"
+check "control: fixture fails with no .gitleaksignore and no allowlist" 1 "$rc"
+fp="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[0]["Fingerprint"])' "$tmp/rep7d.json")"
+commit "$r" .gitleaksignore "$fp" "ignore that one finding"
+run --mode push --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tmp/rep7e.json"
 check "once merged, the fingerprint in .gitleaksignore is honored" 0 "$rc"
 
 # --- 8. a base-branch allowlist applies to later PRs --------------------------
@@ -190,6 +198,29 @@ commit "$r" config.txt "$(leak_line)" "add key $FAKE_KEY"
 run --mode pr --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tmp/rep9e.json"
 check "commit message repeating the key: still fails" 1 "$rc"
 if grep -qF "$FAKE_KEY" "$tmp/rep9e.json"; then bad "commit message leaked into the report"; else ok "report omits the commit message"; fi
+
+# --- 9d. inherited config files and partial reports ----------------------------
+r="$tmp/r9f"; new_repo "$r"
+commit "$r" config/gl.toml '[[allowlists]]
+paths = ['"'''"'testdata/.*'"'''"']'
+commit "$r" .gitleaks.toml '[extend]
+path = "config/gl.toml"'
+base="$(sha "$r" HEAD)"
+commit "$r" testdata/fixture.txt "$(leak_line)"
+commit "$r" config/gl.toml '[[allowlists]]
+paths = ['"'''"'.*'"'''"']' "PR edits the inherited config"
+run --mode pr --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tmp/rep9f.json"
+check "pr mode refuses a base config that extends another file (exit 2)" 2 "$rc"
+grep -q "\[extend\] path" "$tmp/out" && ok "explains why the extend path is refused" || bad "no explanation for refused extend path"
+
+# gitleaks can write a raw report and then exit 1 (partial scan); it must be deleted.
+printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "--report-path" ] && out="$2"; shift; done\nprintf '"'"'[{"Secret":"%s","Message":"oops %s"}]'"'"' "$KEY" "$KEY" > "$out"\nexit 1\n' > "$tmp/partial"
+chmod +x "$tmp/partial"
+r="$tmp/r9h"; new_repo "$r"; base="$(sha "$r" HEAD)"; commit "$r" a.txt "x"
+rm -f "$tmp/rep9h.json"
+KEY="$FAKE_KEY" run --mode pr --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tmp/rep9h.json" --gitleaks "$tmp/partial"
+check "partial-scan error fails the scan (exit 2)" 2 "$rc"
+[ ! -e "$tmp/rep9h.json" ] && ok "the raw report is deleted after a partial-scan error" || bad "raw report left behind"
 
 # --- 10. installer rejects a tampered download --------------------------------
 case "$(uname -m)" in aarch64|arm64) arch=arm64 ;; *) arch=x64 ;; esac
