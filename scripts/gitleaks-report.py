@@ -6,7 +6,8 @@ Usage: gitleaks-report.py <report.json>
 Rewrites the report in place so it is safe to upload as a CI artifact:
   * every finding's Secret is forced to "REDACTED" (gitleaks --redact already
     does this; this is a second line of defence),
-  * commit Author and Email are dropped.
+  * commit Author, Email and Message are dropped (a message can repeat a secret
+    and gitleaks does not redact it).
 Then prints one GitHub "::error" annotation per finding (rule, file, line
 only, never a value) and appends a table to $GITHUB_STEP_SUMMARY when set.
 
@@ -58,8 +59,9 @@ def main(argv):
 
     for f in findings:
         f["Secret"] = "REDACTED"
-        f.pop("Author", None)
-        f.pop("Email", None)
+        # gitleaks does not redact the commit message, which can repeat a secret.
+        for key in ("Author", "Email", "Message"):
+            f.pop(key, None)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(findings, fh, indent=2)
         fh.write("\n")

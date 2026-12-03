@@ -169,6 +169,28 @@ shallow="$tmp/shallow"; git clone -q --depth 1 "file://$r" "$shallow" 2>/dev/nul
 run --mode pr --base "$base" --head "$head" --repo "$shallow" --report "$tmp/rep9s.json"
 check "shallow clone missing the base commit fails (exit 2)" 2 "$rc"
 
+# --- 9b. review fixes: inline allow, merge-only secrets, commit messages -----
+r="$tmp/r9b"; new_repo "$r"; base="$(sha "$r" HEAD)"
+commit "$r" config.txt "$(leak_line) # gitleaks:allow"
+run --mode pr --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tmp/rep9b.json"
+check "an inline gitleaks:allow comment does not suppress a finding" 1 "$rc"
+
+r="$tmp/r9c"; new_repo "$r"; echo base > "$r/f.txt"; git -C "$r" add -A; git -C "$r" commit -q -m base; base="$(sha "$r" HEAD)"
+git -C "$r" checkout -q -b feat; commit "$r" f.txt "feature side"
+git -C "$r" checkout -q main; commit "$r" f.txt "main side"
+git -C "$r" checkout -q feat; git -C "$r" merge main >/dev/null 2>&1 || true
+printf 'resolved\n%s\n' "$(leak_line)" > "$r/f.txt"; git -C "$r" add -A; git -C "$r" commit -q -m "merge main"
+run --mode pr --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tmp/rep9c.json"
+check "a secret that only appears in a merge-conflict resolution is found" 1 "$rc"
+run --mode full --repo "$r" --report "$tmp/rep9d.json"
+check "full scan also finds the merge-only secret" 1 "$rc"
+
+r="$tmp/r9e"; new_repo "$r"; base="$(sha "$r" HEAD)"
+commit "$r" config.txt "$(leak_line)" "add key $FAKE_KEY"
+run --mode pr --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tmp/rep9e.json"
+check "commit message repeating the key: still fails" 1 "$rc"
+if grep -qF "$FAKE_KEY" "$tmp/rep9e.json"; then bad "commit message leaked into the report"; else ok "report omits the commit message"; fi
+
 # --- 10. installer rejects a tampered download --------------------------------
 case "$(uname -m)" in aarch64|arm64) arch=arm64 ;; *) arch=x64 ;; esac
 mkdir -p "$tmp/fake"; echo "not a real tarball" > "$tmp/fake/gitleaks_8.30.1_linux_$arch.tar.gz"

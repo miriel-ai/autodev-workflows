@@ -38,12 +38,19 @@ tag plus `v1.x.y`).
 | `schedule` (weekly) and `workflow_dispatch` | full history of every ref |
 
 Secrets added and then removed *within* a PR are still found: every commit in the
-range is scanned, not just the final tree.
+range is scanned, not just the final tree. Merge commits are scanned too (their
+diff against the first parent), so a secret that only appears in a conflict
+resolution is caught. One consequence: a PR that merges the base branch into its
+branch can be flagged for a secret that is already on the base branch.
+
+Inline `gitleaks:allow` comments are **ignored** (`--ignore-gitleaks-allow`), because the code
+being scanned could otherwise approve its own secret. Use the allowlist below.
 
 gitleaks always runs with `--redact`. The job fails on any finding. The job log
 shows rule, file, line and short commit only; the report artifact
 (`gitleaks-report`, 14 days) has the secret forced to `REDACTED` and the commit
-author name and email removed.
+author name, email and commit message removed (gitleaks does not redact commit
+messages, which can repeat a secret).
 
 ## Allowlisting known fixtures: `.gitleaks.toml`
 

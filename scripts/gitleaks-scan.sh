@@ -18,7 +18,9 @@
 #   --report <file>    redacted JSON report to write (default ./gitleaks-report.json)
 #   --gitleaks <bin>   gitleaks binary (default: $GITLEAKS_BIN, else gitleaks on PATH)
 #
-# Always runs gitleaks with --redact. Exits 0 when clean, 1 on any finding,
+# Always runs gitleaks with --redact, and with --ignore-gitleaks-allow so a
+# "gitleaks:allow" comment in the scanned code cannot approve its own secret
+# (use the allowlist instead). Exits 0 when clean, 1 on any finding,
 # 2 on bad usage or an error (a failed scan never counts as a pass).
 #
 # Allowlist: an optional .gitleaks.toml (and .gitleaksignore) at the repo
@@ -86,6 +88,14 @@ case "$mode" in
   *) die "--mode must be pr, push or full" ;;
 esac
 
+# gitleaks reads "git log -p", which prints no patch for merge commits, so a
+# secret that appears only in a merge (e.g. a conflict resolution) would be
+# missed. Show each merge's diff against its first parent as well. This does not
+# change which commits are walked. Trade-off: a merge of the base branch into a
+# PR branch shows what that merge brought in, so a secret already on the base
+# branch can be reported on such a PR (it is a real finding either way).
+log_opts="$log_opts --diff-merges=first-parent"
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -134,6 +144,7 @@ rc=0
 "$bin" git \
   --no-banner --no-color \
   --redact \
+  --ignore-gitleaks-allow \
   --exit-code 2 \
   --config "$config" \
   --gitleaks-ignore-path "$ignore_dir" \
