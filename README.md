@@ -161,6 +161,25 @@ of its own and never prints the token. The full lane
 (minting tokens, scopes, the prod rule) is documented in miriel-infra's
 `docs/tolgalen-deploy-tokens.md` (miriel-internal).
 
+### `gitleaks.yml`
+
+Secret-leak gate: runs the free gitleaks binary (pinned version + checksum, always
+`--redact`) over a PR's commits, a push to the default branch, or the full history
+(weekly / manual), and fails on any finding. Meant to be required org-wide via a
+repository ruleset, and callable from any repo:
+
+```yaml
+jobs:
+  gitleaks:
+    permissions:
+      contents: read
+    uses: miriel-ai/autodev-workflows/.github/workflows/gitleaks.yml@v1
+```
+
+A repo can keep an optional `.gitleaks.toml` for known test fixtures. Allowlist format,
+the ruleset settings (evaluate, active, rollback) and the install steps are in
+[`docs/gitleaks.md`](docs/gitleaks.md).
+
 ## Versioning
 
 Pin to the moving major tag:

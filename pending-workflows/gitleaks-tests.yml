@@ -1,0 +1,30 @@
+# gitleaks-tests.yml — tests for the gitleaks scan scripts (MIR-2703).
+#
+# Runs scripts/tests/test-gitleaks.sh, which installs the pinned gitleaks and
+# checks: a clean PR passes; a PR adding gitleaks' fake AWS key fails with the
+# value redacted; .gitleaks.toml allowlisting works and a PR cannot allowlist
+# its own secret; a tampered gitleaks download is refused.
+
+name: Gitleaks scripts tests
+
+on:
+  pull_request:
+    paths:
+      - "scripts/**"
+      - ".github/workflows/gitleaks.yml"
+      - ".github/workflows/gitleaks-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the gitleaks script tests
+        run: bash scripts/tests/test-gitleaks.sh
