@@ -7,7 +7,8 @@ Used in pull-request mode, where the config is read from the PR's base commit
 so the PR cannot allowlist its own secret. A config with [extend] path (or url)
 makes gitleaks load another file from the working directory, which is the PR's
 checkout, so the PR could edit that file instead. Only [extend] useDefault and
-disabledRules are accepted there; put allowlists in the config file itself.
+disabledRules are accepted there (key and table names matched case-insensitively,
+as gitleaks does); put allowlists in the config file itself.
 
 Exit status: 0 ok, 1 the config extends a file, 2 unreadable or invalid TOML.
 """
@@ -30,13 +31,21 @@ def main(argv):
     except (OSError, tomllib.TOMLDecodeError) as exc:
         print("gitleaks-config-check: cannot read %s: %s" % (argv[1], exc), file=sys.stderr)
         return 2
-    extend = cfg.get("extend") or {}
-    bad = sorted(k for k in ("path", "url") if k in extend)
+    # gitleaks reads its config through a case-insensitive loader (Viper), so
+    # [Extend] and PATH count as much as [extend] and path. Accept only the
+    # known-safe keys instead of listing the dangerous ones.
+    safe = {"usedefault", "disabledrules"}
+    bad = []
+    for table, value in cfg.items():
+        if table.lower() == "extend" and isinstance(value, dict):
+            bad.extend(k for k in value if k.lower() not in safe)
+    bad = sorted(set(bad))
     if bad:
         print(
             "gitleaks-config-check: .gitleaks.toml on the base branch uses [extend] %s; "
-            "that file would be loaded from the PR checkout, so a PR could edit it. "
-            "Inline the rules into .gitleaks.toml (see docs/gitleaks.md)." % " and ".join(bad),
+            "that can load another file from the PR checkout, so a PR could edit it. "
+            "Only useDefault and disabledRules are accepted under [extend]; inline the "
+            "rules into .gitleaks.toml (see docs/gitleaks.md)." % " and ".join(bad),
             file=sys.stderr,
         )
         return 1

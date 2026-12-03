@@ -11,8 +11,10 @@ Rewrites the report in place so it is safe to upload as a CI artifact:
 Then prints one GitHub "::error" annotation per finding (rule, file, line
 only, never a value) and appends a table to $GITHUB_STEP_SUMMARY when set.
 
-Exit status: 0 when the report has no findings, 1 when it has any, 2 when the
-report is missing or not a JSON list.
+Exit status: 0 when the report has no findings, 3 when it has any (sanitized),
+2 when the report is missing or not a JSON list or anything goes wrong. 1 is
+never returned on purpose: it is what an uncaught Python exception exits with,
+so the caller can tell a crash from a sanitized report with findings.
 """
 import json
 import os
@@ -101,8 +103,13 @@ def main(argv):
                 )
             else:
                 fh.write("## gitleaks: no findings\n")
-    return 1 if findings else 0
+    return 3 if findings else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    try:
+        code = main(sys.argv)
+    except Exception as exc:  # report a crash as exit 2, never as a status that means "sanitized"
+        print("gitleaks-report: unexpected error: %s" % type(exc).__name__, file=sys.stderr)
+        code = 2
+    sys.exit(code)

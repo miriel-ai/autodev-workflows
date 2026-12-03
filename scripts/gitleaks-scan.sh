@@ -142,6 +142,13 @@ if [ "$mode" = "pr" ]; then
   printf '%s\n' "$objects" > "$scan_repo/objects/info/alternates"
 fi
 
+# gitleaks writes its raw report (which includes commit messages, unredacted)
+# under $work. Only a report that has been sanitized is copied to $report, so a
+# crash, a cancellation or a signal at any point leaves nothing unsanitized at
+# the path the workflow uploads.
+rm -f "$report"
+raw="$work/raw-report.json"
+
 rc=0
 "$bin" git \
   --no-banner --no-color \
@@ -151,26 +158,25 @@ rc=0
   --config "$config" \
   --gitleaks-ignore-path "$ignore_dir" \
   --report-format json \
-  --report-path "$report" \
+  --report-path "$raw" \
   --log-opts "$log_opts" \
   "$scan_repo" || rc=$?
 
-# gitleaks can write a partial, unsanitized report when it errors. Never leave
-# that behind for the workflow to upload.
 if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
-  rm -f "$report"
   die "gitleaks failed to run (exit $rc); treating the scan as failed"
 fi
-[ -f "$report" ] || die "gitleaks wrote no report"
-# (a report file that is not valid JSON is removed below, too)
+[ -f "$raw" ] || die "gitleaks wrote no report"
 
 rrc=0
-python3 "$here/gitleaks-report.py" "$report" || rrc=$?
-if [ "$rrc" -eq 2 ]; then
-  rm -f "$report"
-  die "could not process the gitleaks report"
+python3 "$here/gitleaks-report.py" "$raw" || rrc=$?
+# 0 = clean, 3 = findings (report sanitized). Anything else, an uncaught
+# exception (exit 1) or a signal included, means the report cannot be trusted:
+# publish nothing.
+if [ "$rrc" -ne 0 ] && [ "$rrc" -ne 3 ]; then
+  die "could not process the gitleaks report (sanitizer exit $rrc)"
 fi
-if [ "$rc" -eq 2 ] || [ "$rrc" -eq 1 ]; then
+cp "$raw" "$report"
+if [ "$rc" -eq 2 ] || [ "$rrc" -eq 3 ]; then
   echo "gitleaks-scan: FAILED: secrets detected (values redacted). Rotate anything real; allowlist known test fixtures per docs/gitleaks.md." >&2
   exit 1
 fi

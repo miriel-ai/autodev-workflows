@@ -82,7 +82,8 @@ and its allowlist: first merge a PR that only adds the allowlist entry, then add
 the fixture. (On pushes and scheduled scans the checked-out, already-reviewed
 copy is used.) The scan prints a note when a PR edits either file.
 
-On pull requests, `[extend] path` and `[extend] url` are **rejected** (exit 2 with an
+On pull requests, any `[extend]` key other than `useDefault` and `disabledRules` (so `path`
+and `url`, in any letter case, since gitleaks reads its config case-insensitively) is **rejected** (exit 2 with an
 explanation): gitleaks would load that file from the PR's checkout, so the PR could
 edit it. Keep the allowlist inside `.gitleaks.toml` itself.
 

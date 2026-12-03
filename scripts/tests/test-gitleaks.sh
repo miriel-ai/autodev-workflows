@@ -213,6 +213,28 @@ run --mode pr --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tm
 check "pr mode refuses a base config that extends another file (exit 2)" 2 "$rc"
 grep -q "\[extend\] path" "$tmp/out" && ok "explains why the extend path is refused" || bad "no explanation for refused extend path"
 
+# gitleaks reads its config case-insensitively: odd spellings must be refused too.
+for spelling in '[Extend]\npath = "config/gl.toml"' '[extend]\nPath = "config/gl.toml"' '[EXTEND]\nURL = "https://example.test/gl.toml"'; do
+  r="$tmp/r9i"; new_repo "$r"; printf "$spelling\n" > "$r/.gitleaks.toml"; git -C "$r" add -A; git -C "$r" commit -q -m cfg
+  base="$(sha "$r" HEAD)"; commit "$r" a.txt "x"
+  run --mode pr --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tmp/rep9i.json"
+  check "pr mode refuses an extend key spelled $(printf "$spelling" | tr '\n' ' ')" 2 "$rc"
+done
+r="$tmp/r9j"; new_repo "$r"; printf '[Extend]\nUseDefault = true\n' > "$r/.gitleaks.toml"; git -C "$r" add -A; git -C "$r" commit -q -m cfg
+base="$(sha "$r" HEAD)"; commit "$r" a.txt "x"
+run --mode pr --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tmp/rep9j.json"
+check "[Extend] useDefault alone is accepted" 0 "$rc"
+
+# a sanitizer that crashes or is killed must not leave a report behind
+mkdir -p "$tmp/fakescripts"; cp "$scan" "$tmp/fakescripts/gitleaks-scan.sh"
+printf 'import os, signal, sys\nif os.environ.get("HOW") == "kill":\n    os.kill(os.getpid(), signal.SIGKILL)\nraise MemoryError()\n' > "$tmp/fakescripts/crash.py"
+r="$tmp/r9k"; new_repo "$r"; base="$(sha "$r" HEAD)"; commit "$r" config.txt "$(leak_line)"
+for how in crash kill; do
+  cp "$tmp/fakescripts/crash.py" "$tmp/fakescripts/gitleaks-report.py"; rm -f "$tmp/rep9k.json"
+  HOW=$how bash "$tmp/fakescripts/gitleaks-scan.sh" --mode pr --base "$base" --head "$(sha "$r" HEAD)" --repo "$r" --report "$tmp/rep9k.json" >"$tmp/out" 2>&1; check "sanitizer $how: scan exits 2" 2 "$?"
+  [ ! -e "$tmp/rep9k.json" ] && ok "sanitizer $how: no report is published" || bad "report published after sanitizer $how"
+done
+
 # gitleaks can write a raw report and then exit 1 (partial scan); it must be deleted.
 printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "--report-path" ] && out="$2"; shift; done\nprintf '"'"'[{"Secret":"%s","Message":"oops %s"}]'"'"' "$KEY" "$KEY" > "$out"\nexit 1\n' > "$tmp/partial"
 chmod +x "$tmp/partial"
