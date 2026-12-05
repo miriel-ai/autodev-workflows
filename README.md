@@ -205,7 +205,9 @@ an image.
 The checker fails closed where Docker and the shell could disagree: a heredoc other
 than a plain `<<NAME` / `<<-NAME` word, an ARG default it cannot evaluate, and
 any use of the builder-set platform ARGs (`TARGETARCH` and friends) in a `FROM`
-are rejected rather than guessed at.
+are rejected rather than guessed at. A `# syntax=` directive is accepted only for
+the frontends listed under `syntax_frontends` in the policy (`docker/dockerfile:*`),
+because BuildKit runs that image in place of its own parser.
 
 To bump the policy: edit `policy/base-images.yml` (raise a floor, widen a
 `tag_pattern`, add an image), increment `version`, add or adjust a fixture in

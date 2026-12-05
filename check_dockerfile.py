@@ -116,6 +116,13 @@ class Policy:
                 "floor_text": entry.get("min_version"),
                 "examples": examples,
             }
+        frontends = data.get("syntax_frontends")
+        if frontends is not None and not isinstance(frontends, list):
+            raise PolicyError(f"{source}: 'syntax_frontends' must be a list of regexes")
+        try:
+            self.syntax_frontends = [re.compile(p) for p in frontends or []]
+        except (TypeError, re.error) as exc:
+            raise PolicyError(f"{source}: bad 'syntax_frontends' pattern: {exc}") from exc
         banned = data.get("banned")
         if banned is not None and not isinstance(banned, list):
             raise PolicyError(f"{source}: 'banned' must be a list")
@@ -133,6 +140,15 @@ class Policy:
         except (OSError, yaml.YAMLError, UnicodeDecodeError) as exc:
             raise PolicyError(f"cannot read policy {path}: {exc}") from exc
         return cls(data, str(path))
+
+    def syntax_summary(self) -> str:
+        return "; ".join(p.pattern for p in self.syntax_frontends) or "no syntax directive"
+
+    def check_syntax(self, value: str) -> str | None:
+        """Return why a '# syntax=' frontend is rejected, or None when it is trusted."""
+        if any(p.fullmatch(value) for p in self.syntax_frontends):
+            return None
+        return f"syntax frontend '{value}' is not trusted (BuildKit would run it in place of the built-in Dockerfile parser)"
 
     def allowed_summary(self) -> str:
         parts = []
@@ -233,6 +249,7 @@ def _substitute(text: str, args: dict[str, str], line: int) -> str:
 def _parse_arg(rest: str, known: dict[str, str], line: int) -> dict[str, str | None]:
     """Parse the operands of an ARG instruction into {name: default-or-None}."""
     result: dict[str, str | None] = {}
+    known = dict(known)  # each operand sees the ones before it, as Docker evaluates them
     tokens = re.findall(r"""(?:[^\s"']|"[^"]*"|'[^']*')+""", rest)
     if not tokens:
         raise DockerfileError(line, "ARG has no name")
@@ -247,6 +264,7 @@ def _parse_arg(rest: str, known: dict[str, str], line: int) -> dict[str, str | N
                 result[name] = _substitute(value, known, line)
             except DockerfileError:
                 result[name] = _UNRESOLVED  # a FROM that uses it fails loudly
+            known[name] = result[name]
         else:
             result[name] = None
     return result
@@ -297,11 +315,11 @@ def _heredocs(instruction: str, line: int) -> list[tuple[str, str]]:
     return found
 
 
-def _logical_lines(text: str) -> list[tuple[int, str]]:
-    """Return (first line number, instruction text) with continuations joined.
+def _logical_lines(text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str, str]]]:
+    """Return ([(first line number, instruction text)], [(line, directive, value)]).
 
-    Comments, blank lines and heredoc bodies are dropped; the escape parser
-    directive is honoured.
+    Continuations are joined; comments, blank lines and heredoc bodies are dropped; the escape
+    parser directive is honoured.
     """
     # Docker splits on LF only. Any other line or control character could be read as a line
     # break by one parser and not the other, so refuse the file instead of picking a reading.
@@ -310,10 +328,12 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
         raise DockerfileError(text.count("\n", 0, bad.start()) + 1, f"unsupported control or line-separator character U+{ord(bad.group()):04X}")
     lines = [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n")]
     escape = "\\"
-    for raw in lines:
+    directives: list[tuple[int, str, str]] = []
+    for n, raw in enumerate(lines, 1):
         m = re.fullmatch(r"\s*#\s*([A-Za-z][A-Za-z0-9]*)\s*=\s*(\S+)\s*", raw)
         if not m or m.group(1).lower() not in _DIRECTIVES:
             break  # the first ordinary comment, blank line or instruction ends the directives
+        directives.append((n, m.group(1).lower(), m.group(2)))
         if m.group(1).lower() == "escape":
             if m.group(2) not in ("\\", "\x60"):
                 raise DockerfileError(1, f"unsupported escape directive '{m.group(2)}'")
@@ -350,7 +370,7 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
                         break
                 else:
                     raise DockerfileError(start, f"heredoc <<{word} is never terminated")
-    return out
+    return out, directives
 
 
 def _from_refs(instr: str, rest: str, line: int) -> list[str]:
@@ -414,7 +434,7 @@ def check_text(text: str, policy: Policy) -> tuple[list[tuple[int, str, str]], i
 
     Raises DockerfileError when the file cannot be parsed.
     """
-    problems: list[tuple[int, str, str]] = []
+    problems: list[tuple[int, str, str, str]] = []
     global_args: dict[str, str] = {}
     stage_args: dict[str, str] = {}
     stages: list[str] = []  # lowercase aliases, "" for unnamed
@@ -427,9 +447,16 @@ def check_text(text: str, policy: Policy) -> tuple[list[tuple[int, str, str]], i
             raise DockerfileError(line, f"cannot parse image '{raw}': {exc}") from exc
         reason = policy.check_ref(name, tag, has_digest)
         if reason:
-            problems.append((line, raw if raw == resolved else f"{raw} -> {resolved}", reason))
+            problems.append((line, raw if raw == resolved else f"{raw} -> {resolved}", reason, policy.allowed_summary()))
 
-    instructions = [(line, *_split_instruction(instr, line)) for line, instr in _logical_lines(text)]
+    logical, directives = _logical_lines(text)
+    for line, name, value in directives:
+        if name == "syntax":
+            # BuildKit runs the named frontend image, which can ignore every FROM checked below.
+            reason = policy.check_syntax(value)
+            if reason:
+                problems.append((line, f"# syntax={value}", reason, policy.syntax_summary()))
+    instructions = [(line, *_split_instruction(instr, line)) for line, instr in logical]
     # COPY --from / RUN --mount may name a stage declared later in the file.
     froms = [_parse_from(rest, line) for line, instr, rest, _ in instructions if instr == "FROM"]
     all_stages = {alias.lower() for _, alias in froms if alias}
@@ -499,8 +526,8 @@ def check_file(path: str, policy: Policy) -> bool:
     except DockerfileError as exc:
         _report(path, exc.line, f"cannot check Dockerfile: {exc.message}")
         return False
-    for line, image, reason in problems:
-        _report(path, line, f"REJECTED base image '{image}': {reason.rstrip('.')}. Allowed base images: {policy.allowed_summary()}")
+    for line, image, reason, allowed in problems:
+        _report(path, line, f"REJECTED '{image}': {reason.rstrip('.')}. Allowed: {allowed}")
     return not problems
 
 

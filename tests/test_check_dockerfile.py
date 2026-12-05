@@ -48,6 +48,9 @@ ALLOWED = {
     "nginx-alpine": "FROM nginx:alpine\nCOPY dist /usr/share/nginx/html\n",
     "nginx-unprivileged": "FROM nginxinc/nginx-unprivileged:1.27-alpine\n",
     "multistage": MULTISTAGE,
+    "trusted-syntax-frontends": "# syntax=docker/dockerfile:1.7-labs\n# escape=\\\nFROM node:22.23.4-alpine\n",
+    "syntax-frontend-digest": "# syntax=docker/dockerfile:1@sha256:" + "b" * 64 + "\nFROM node:22.23.4-alpine\n",
+    "arg-operands-in-order": "ARG PICK=node:22.23.4-alpine BASE=${PICK}\nFROM ${BASE}\n",
     "forward-stage-ref": "FROM node:22.23.4-alpine AS app\nCOPY --from=builder /x /x\nFROM node:22.23.4-alpine AS builder\n",
     "here-string": "FROM node:22.23.4-alpine\nRUN cat <<< hello\n",
     "crlf": b"FROM node:22.23.4-alpine\r\nRUN echo hi\r\n",
@@ -58,7 +61,7 @@ ALLOWED = {
 
 # name -> (Dockerfile text, line of the rejected image, substrings the message must contain)
 REJECTED = {
-    "php": ("FROM php:8.2-apache\nCOPY . /var/www/html\n", 1, ["php:8.2-apache", "banned", "Allowed base images", "node"]),
+    "php": ("FROM php:8.2-apache\nCOPY . /var/www/html\n", 1, ["php:8.2-apache", "banned", "Allowed:", "node"]),
     "wordpress": ("FROM wordpress:6\n", 1, ["wordpress:6", "banned"]),
     "node-old": ("FROM node:18.0.0-alpine\n", 1, ["node:18.0.0-alpine", "below the minimum 22.23.4"]),
     "node-below-floor": ("FROM node:22.23.3-alpine\n", 1, ["node:22.23.3-alpine", "below the minimum 22.23.4"]),
@@ -72,6 +75,9 @@ REJECTED = {
     "quoted-copy-flag-name": ('FROM node:22.23.4-alpine\nCOPY --fr"om"=php:8.2-apache /usr/local/bin/php /php\n', 2, ["php:8.2-apache"]),
     "quoted-mount-flag-name": ('FROM node:22.23.4-alpine\nRUN --mo"unt"=type=bind,from=php:8.2-apache,target=/x true\n', 2, ["php:8.2-apache"]),
     "fully-quoted-flag": ('FROM node:22.23.4-alpine\nCOPY "--from=php:8.2-apache" /a /b\n', 2, ["php:8.2-apache"]),
+    "untrusted-syntax-frontend": ("# syntax=evil.example/frontend:1\nFROM node:22.23.4-alpine\n", 1, ["syntax=evil.example/frontend:1", "not trusted"]),
+    "syntax-frontend-lookalike": ("# syntax=docker/dockerfile:1/../evil\nFROM node:22.23.4-alpine\n", 1, ["not trusted"]),
+    "arg-operands-sequential": ("ARG PICK=node:22.23.4-alpine\nARG PICK=php:8.2-apache BASE=${PICK}\nFROM ${BASE}\n", 3, ["php:8.2-apache", "banned"]),
     "split-flag": ("FROM node:22.23.4-alpine\nCOPY --fro\\\nm=php:8.2-apache /a /b\n", 2, ["php:8.2-apache"]),
     "heredoc-in-quotes": ("FROM node:22.23.4-alpine\nRUN echo 'x<<EOF'\nFROM php:8.2-apache\nRUN <<EOF\nhi\nEOF\n", 3, ["php:8.2-apache"]),
     "directive-after-comment": ("# note=x\n# escape=\x60\nFROM node:22.23.4-alpine\nCOPY --fro\\\nm=php:8.2-apache /a /b\n", 4, ["php:8.2-apache"]),
@@ -107,6 +113,8 @@ UNPARSEABLE = {
 
 
 def run(*args, env=None):
+    if env is None:  # plain messages, even when the suite itself runs under GitHub Actions
+        env = {**os.environ, "GITHUB_ACTIONS": "false"}
     return subprocess.run(
         [sys.executable, str(SCRIPT), *map(str, args)],
         capture_output=True, text=True, cwd=ROOT, env=env,
@@ -278,6 +286,17 @@ def test_check_ref_matrix(policy, ref, ok):
 
 def check(text, policy):
     return cd.check_text(text, policy)[0]
+
+
+def test_syntax_directive_only_counts_at_the_top(policy):
+    assert check("# note\n# syntax=evil/x:1\nFROM node:22.23.4-alpine\n", policy) == []
+
+
+def test_policy_without_syntax_frontends_rejects_any_syntax_directive(tmp_path):
+    policy = tmp_path / "p.yml"
+    policy.write_text("version: 1\nimages:\n  - name: node\n    tag_pattern: '.*'\n")
+    path = write(tmp_path, "s", "# syntax=docker/dockerfile:1\nFROM node:22\n")
+    assert run("--policy", policy, path).returncode == 1
 
 
 def test_stage_names_are_case_insensitive_and_shadow_images(policy):

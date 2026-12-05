@@ -63,6 +63,13 @@ images:
       run with cap_drop: ALL (the stock nginx image needs capabilities to bind
       port 80 and chown its cache directories).
 
+# Frontends a `# syntax=` parser directive may name (Python regexes, matched against the whole
+# value). BuildKit runs that image instead of its built-in Dockerfile parser, so an untrusted one
+# could build from any base while every FROM still looks fine. A policy with no entries here
+# rejects every syntax directive.
+syntax_frontends:
+  - '(?:docker\.io/)?docker/dockerfile:\d+(?:\.\d+){0,2}(?:-labs)?(?:@sha256:[0-9a-f]{64})?'
+
 banned:
   - name: php
     reason: >-
