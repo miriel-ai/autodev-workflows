@@ -161,7 +161,11 @@ of its own and never prints the token. The full lane
 (minting tokens, scopes, the prod rule) is documented in miriel-infra's
 `docs/tolgalen-deploy-tokens.md` (miriel-internal).
 
-### `check-dockerfile.yml`
+### `check-dockerfile.yml` (upcoming)
+
+> **Not available yet.** The reusable workflow lands in a follow-up PR and is
+> usable once the `v1` tag is moved after that PR merges. The policy and checker
+> below are already in this repo and run locally.
 
 Fails the calling job when a Dockerfile's base image is not on the allowlist.
 Used by the App Builder lane (generated apps in `miriel-apps`), but it is
@@ -177,43 +181,52 @@ runtime-agnostic: it only reads Dockerfiles.
       # workflows_ref: v1     # where the script + policy come from; keep equal to the @ref above
 ```
 
-A glob that matches nothing, an unreadable file and an unparseable `FROM` fail
-the job just like a rejected image; nothing passes quietly. The same check runs
-locally: `python check_dockerfile.py path/to/Dockerfile` (needs PyYAML).
+The same check runs locally: `python check_dockerfile.py path/to/Dockerfile` (needs PyYAML).
 
 #### Base-image policy
 
-The allowlist is `policy/base-images.yml` (it carries a `version` field). It
-is a **tag allowlist**: each entry names an image, a `tag_pattern` regex and an
-optional `min_version` floor; `banned` entries (PHP, WordPress) only sharpen the
-rejection message. Every `FROM` is checked, plus `COPY --from=<image>` and
-`RUN --mount=from=<image>`; stage references (`FROM build`) and `scratch` are
-fine, and an `ARG`-driven `FROM` is resolved from the ARG defaults declared
-before the first `FROM` or rejected with the reason. The allowlist today: node
->= 22.23.4, python >= 3.11 slim, nginx alpine and
+The allowlist is `policy/base-images.yml` (it carries a `version` field). It is a tag
+allowlist: each entry names an image, a `tag_pattern` regex and an optional
+`min_version` floor; `banned` entries (PHP, WordPress) only sharpen the rejection
+message. Today: node >= 22.23.4, python >= 3.11 slim, nginx alpine and
 `nginxinc/nginx-unprivileged` alpine. PHP is banned outright.
 
-The check sees ARG *defaults* only, so the build must not override a base-image
-ARG with `--build-arg`, and it must pull fresh (`pull: true`) so a floating tag
-like `22-alpine` resolves to the current patch release. A tag with fewer
-components than its floor (`22-alpine`) floats to the newest release of that
-line and passes; `22.5` does not. Digest-bearing references (`name@sha256:...`,
-with or without a tag) are rejected: Docker resolves the digest and ignores the
-tag, so the version cannot be verified until digests come from an approved
-mirror. `ONBUILD` triggers are checked too, with any `--from` operand treated as
-an image.
-The checker fails closed where Docker and the shell could disagree: a heredoc other
-than a plain `<<NAME` / `<<-NAME` word, an ARG default it cannot evaluate, and
-any use of the builder-set platform ARGs (`TARGETARCH` and friends) in a `FROM`
-are rejected rather than guessed at. A `# syntax=` directive is accepted only for
-the frontends listed under `syntax_frontends` in the policy (`docker/dockerfile:*`),
-because BuildKit runs that image in place of its own parser.
+**Pinning.** node and python must pin the full patch version
+(`node:22.23.4-alpine`); a floating tag such as `node:22-alpine3.20` fails with "pin the
+patch version", because it can resolve to an old release. A reference with an
+`@sha256:` digest is accepted for any listed image: the digest is the pin. The
+checker cannot tell which version a digest is, so confirming the resolved base
+after the build is a separate, later step. Build with `pull: true` so floating nginx
+tags are current.
+
+**Fail closed.** The checker reads a narrow Dockerfile grammar and rejects, with
+a reason, anything outside it. A construct it cannot read exactly is a false
+reject ("simplify your Dockerfile"), never a pass. Rejected:
+
+- parser directives: `# syntax=`, `# escape=`, and any `# name=value` comment before the first
+  instruction (the default Dockerfile frontend is the only one supported);
+- heredocs and any other `<<` in `RUN`, `COPY`, `ADD`; `ONBUILD`; unknown instructions;
+- control characters, non-LF line breaks, and lines ending in a doubled backslash;
+- a `FROM` that is not `FROM [--platform=<literal>] IMAGE [AS name]` with one unquoted
+  `[registry/]name[:tag][@digest]` image. `--platform` takes a literal only
+  (`--platform=linux/amd64`; `$BUILDPLATFORM` is rejected). The image may use `$NAME` or
+  `${NAME}` only for an `ARG` declared before the first `FROM` with a plain literal
+  default (no quotes, no expansions); the builder-set platform ARGs never qualify;
+- `COPY`/`ADD --from=` and `RUN --mount=...from=` operands that are not a literal
+  stage name, stage index or image, and any quoted flag word.
+
+Every image left after parsing, `FROM` and `--from` operands alike, must be on the
+allowlist. Stage references (including forward ones in `--from`) and `scratch` are
+fine. The check sees ARG defaults only, so the build must not override a
+base-image ARG with `--build-arg`.
 
 To bump the policy: edit `policy/base-images.yml` (raise a floor, widen a
-`tag_pattern`, add an image), increment `version`, add or adjust a fixture in
-`tests/fixtures/` plus its row in `tests/test_check_dockerfile.py`, and run
-`pytest`. The change reaches callers when the `v1` tag is moved; callers pinned
-to a `v1.x.y` tag keep the old policy until they bump.
+`tag_pattern`, add an image), increment `version`, and run `pytest`. The tests derive their
+node and python versions from the policy floors, so a floor bump needs no test
+edits; a new image or tag shape needs a row in the `ALLOWED`/`REJECTED` tables (and
+the tag matrix at the bottom) in `tests/test_check_dockerfile.py`. The change reaches
+callers when the `v1` tag is moved; callers pinned to a `v1.x.y` tag keep the old
+policy until they bump.
 
 ## Versioning
 

@@ -1,54 +1,54 @@
 # Base-image allowlist for generated apps (MIR-2833, part of MIR-713).
 #
-# Every `FROM` in a checked Dockerfile (and every `COPY --from=<image>` /
-# `RUN --mount=from=<image>`) must name an image listed under `images` whose
-# tag matches `tag_pattern` and, where `min_version` is set, whose version is
-# at or above it. Anything else is rejected by check_dockerfile.py. Images on
-# `banned` are rejected with the reason given (they would be rejected anyway;
-# the entry only makes the message better).
+# Every FROM in a checked Dockerfile (and every COPY/ADD --from=<image> and
+# RUN --mount=from=<image>) must name an image listed under images whose tag
+# matches tag_pattern and, where min_version is set, whose version is at or above
+# it. Anything else is rejected by check_dockerfile.py. Images under banned are
+# rejected with the reason given (they would be rejected anyway; the entry only
+# makes the message better).
 #
-# The policy is a tag allowlist. The build must also pull the base fresh
-# (`pull: true`) so a floating tag such as `22-alpine` resolves to the current
-# patch release, with current ca-certificates, instead of a stale cached layer.
-# A digest pin through an ECR mirror is a later step and is not done here.
+# Pinning: node and python must pin the full patch version (node:22.23.4-alpine);
+# a floating tag such as node:22-alpine3.20 can resolve to an old release, so it is
+# rejected with "pin the patch version". A reference with an @sha256: digest is
+# accepted for any listed image: the digest is the pin. (The checker cannot tell
+# which version a digest is; verifying the resolved base after the build is a
+# separate, later step.) The build should still pull fresh (pull: true) so
+# floating nginx tags are current. A digest pin through an ECR mirror is later.
 #
 # Entry fields:
 #   name         Image repository, Docker Hub spelling without registry or
-#                `library/` (so `node`, `nginxinc/nginx-unprivileged`). The
-#                checker maps docker.io/library/node and friends to this name.
-#                Images from any other registry never match.
-#   tag_pattern  Python regex, matched against the whole tag. When `min_version`
-#                is set it must capture the version in a group named `version`.
-#   min_version  Optional floor, `MAJOR[.MINOR[.PATCH]]`. A tag that gives fewer
-#                components (`22-alpine`) floats to the newest release of that
-#                line, so it passes when the newest possible release in the line
-#                is at or above the floor: `22` and `22.23` pass a 22.23.4
-#                floor, `22.5` does not. That relies on `pull: true`.
+#                library/ (so node, nginxinc/nginx-unprivileged). The checker maps
+#                docker.io/library/node and friends to this name. Images from
+#                any other registry never match.
+#   tag_pattern  Python regex, matched against the whole tag. When min_version is
+#                set it must capture the version in a group named version.
+#   min_version  Optional floor, MAJOR[.MINOR[.PATCH]], compared with the captured
+#                version as a number tuple.
 #   examples     Tags shown in rejection messages to say what is allowed.
 #   notes        Why the entry exists. Not read by the checker.
 #
-# To bump a floor or add an image: edit this file, raise `version` by one, add
-# or adjust a fixture in tests/, and run pytest. See "Base-image policy" in the
-# README.
+# To bump a floor or add an image: edit this file, raise version by one, update the
+# version constants and fixture tables at the top of tests/test_check_dockerfile.py,
+# and run pytest. See "Base-image policy" in the README.
 version: 1
 
 images:
   - name: node
-    tag_pattern: '(?P<version>\d+(?:\.\d+){0,2})(?:-(?:alpine(?:\d+\.\d+)?|slim|bookworm|bookworm-slim|trixie|trixie-slim))?'
+    tag_pattern: '(?P<version>\d+\.\d+\.\d+)(?:-(?:alpine(?:\d+\.\d+)?|slim|bookworm|bookworm-slim|trixie|trixie-slim))?'
     min_version: "22.23.4"
-    examples: ["22.23.4-alpine", "24-slim", "22-alpine"]
+    examples: ["22.23.4-alpine", "24.1.0-slim"]
     notes: >-
       22.23.3 shipped the pre-fix CA roots; 22.23.4 is the first release with
       the corrected bundle.
 
   - name: python
-    tag_pattern: '(?P<version>\d+\.\d+(?:\.\d+)?)-slim(?:-(?:bookworm|trixie))?'
+    tag_pattern: '(?P<version>\d+\.\d+\.\d+)-slim(?:-(?:bookworm|trixie))?'
     min_version: "3.11"
-    examples: ["3.12-slim", "3.13.1-slim-bookworm"]
+    examples: ["3.12.4-slim", "3.13.1-slim-bookworm"]
     notes: >-
       Slim (Debian) variants only, so ca-certificates comes from the current
-      Debian package on a fresh pull. The 3.11 floor is a judgement call (3.10
-      is past end of life); raise it as releases age out.
+      Debian package on a fresh pull. The 3.11 floor was confirmed by Tyler;
+      raise it as releases age out.
 
   - name: nginx
     tag_pattern: '(?:(?P<version>\d+(?:\.\d+){0,2}|stable|mainline)-)?alpine(?:\d+\.\d+)?(?:-slim)?'
@@ -62,13 +62,6 @@ images:
       The unprivileged build, for apps that must keep working once containers
       run with cap_drop: ALL (the stock nginx image needs capabilities to bind
       port 80 and chown its cache directories).
-
-# Frontends a `# syntax=` parser directive may name (Python regexes, matched against the whole
-# value). BuildKit runs that image instead of its built-in Dockerfile parser, so an untrusted one
-# could build from any base while every FROM still looks fine. A policy with no entries here
-# rejects every syntax directive.
-syntax_frontends:
-  - '(?:docker\.io/)?docker/dockerfile:\d+(?:\.\d+){0,2}(?:-labs)?(?:@sha256:[0-9a-f]{64})?'
 
 banned:
   - name: php
