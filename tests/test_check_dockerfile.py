@@ -48,6 +48,8 @@ ALLOWED = {
     "nginx-alpine": "FROM nginx:alpine\nCOPY dist /usr/share/nginx/html\n",
     "nginx-unprivileged": "FROM nginxinc/nginx-unprivileged:1.27-alpine\n",
     "multistage": MULTISTAGE,
+    "forward-stage-ref": "FROM node:22.23.4-alpine AS app\nCOPY --from=builder /x /x\nFROM node:22.23.4-alpine AS builder\n",
+    "here-string": "FROM node:22.23.4-alpine\nRUN cat <<< hello\n",
     "arg-from": "ARG NODE_VERSION=22.23.4\nARG VARIANT=alpine\nFROM node:${NODE_VERSION}-${VARIANT} AS build\nFROM python:${PY:-3.12}-slim\n",
 }
 
@@ -59,7 +61,13 @@ REJECTED = {
     "node-below-floor": ("FROM node:22.23.3-alpine\n", 1, ["node:22.23.3-alpine", "below the minimum 22.23.4"]),
     "node-latest": ("FROM node\n", 1, ["no tag", "latest"]),
     "other-registry": ("FROM ghcr.io/someone/node:22.23.4-alpine\n", 1, ["ghcr.io/someone/node", "not an allowed base image"]),
-    "digest-only": (f"FROM node@{SHA}\n", 1, ["digest only"]),
+    "digest-only": (f"FROM node@{SHA}\n", 1, ["pinned by digest"]),
+    "tag-and-digest": (f"FROM node:22.23.4-alpine@{SHA}\n", 1, ["pinned by digest", "ignores the tag"]),
+    "onbuild-copy-from": ("FROM node:22.23.4-alpine AS base\nONBUILD COPY --from=php:8.2-apache /usr/local/bin/php /php\nFROM base\n", 2, ["php:8.2-apache"]),
+    "quoted-mount-field": ('FROM node:22.23.4-alpine\nRUN --mount=type=bind,"from=php:8.2-apache",target=/x true\n', 2, ["php:8.2-apache"]),
+    "split-flag": ("FROM node:22.23.4-alpine\nCOPY --fro\\\nm=php:8.2-apache /a /b\n", 2, ["php:8.2-apache"]),
+    "heredoc-in-quotes": ("FROM node:22.23.4-alpine\nRUN echo 'x<<EOF'\nFROM php:8.2-apache\nRUN <<EOF\nhi\nEOF\n", 3, ["php:8.2-apache"]),
+    "directive-after-comment": ("# note=x\n# escape=\x60\nFROM node:22.23.4-alpine\nCOPY --fro\\\nm=php:8.2-apache /a /b\n", 4, ["php:8.2-apache"]),
     "second-stage": ("FROM node:22.23.4-alpine AS build\nFROM php:8.2-apache\n", 2, ["php:8.2-apache"]),
     "copy-from": ("FROM node:22.23.4-alpine\nCOPY --from=php:8.2-apache /usr/local/bin/php /php\n", 2, ["php:8.2-apache"]),
     "run-mount": ("FROM node:22.23.4-alpine\nRUN --mount=type=bind,from=php:8.2-apache,target=/x true\n", 2, ["php:8.2-apache"]),
@@ -75,6 +83,9 @@ UNPARSEABLE = {
     "arg-no-default": (b"ARG BASE\nFROM ${BASE}\n", "no default value"),
     "unsupported-expansion": (b"FROM node:${V%x}\n", "unsupported"),
     "bad-flag": (b"FROM --bogus=1 node:22.23.4-alpine\n", "unsupported FROM flag"),
+    "escaped-escape": (b"FROM node:22.23.4-alpine\nRUN echo hi \\\\\nFROM php:8.2-apache\n", "escaped escape character"),
+    "unbalanced-mount-quote": (b'FROM node:22.23.4-alpine\nRUN --mount=type=bind,"from=php:8.2-apache,target=/x true\n', "unbalanced quote"),
+    "onbuild-from": (b"FROM node:22.23.4-alpine\nONBUILD FROM php:8.2-apache\n", "ONBUILD needs a trigger"),
 }
 
 
@@ -149,6 +160,16 @@ def test_pattern_matching_nothing_is_an_error(tmp_path):
     assert "no Dockerfile matches" in result.stderr
 
 
+def test_github_actions_annotation_escapes_newlines_in_the_path(tmp_path):
+    folder = tmp_path / "x\n::error::injected"
+    folder.mkdir()
+    result = run(write(folder, "php", REJECTED["php"][0]), env={**os.environ, "GITHUB_ACTIONS": "true"})
+    lines = result.stderr.splitlines()
+    assert result.returncode == 1
+    assert "%0A" in lines[0]
+    assert not any(line.startswith("::error::injected") for line in lines)
+
+
 def test_github_actions_annotation_format(tmp_path):
     path = write(tmp_path, "php", REJECTED["php"][0])
     result = run(path, env={**os.environ, "GITHUB_ACTIONS": "true"})
@@ -180,6 +201,16 @@ def test_empty_or_broken_policy_fails_loud(tmp_path, content):
     result = run("--policy", policy, write(tmp_path, "ok", ALLOWED["node-alpine"]))
     assert result.returncode == 2
     assert "policy" in result.stderr
+
+
+@pytest.mark.parametrize("extra", ["banned: true\n", "banned: {a: 1}\n", "examples_bad"])
+def test_malformed_optional_policy_fields_exit_2(tmp_path, extra):
+    body = "version: 1\nimages:\n  - name: node\n    tag_pattern: '.*'\n"
+    policy = tmp_path / "p.yml"
+    policy.write_text(body + ("    examples: 1\n" if extra == "examples_bad" else extra))
+    result = run("--policy", policy, write(tmp_path, "ok", ALLOWED["node-alpine"]))
+    assert result.returncode == 2
+    assert "Traceback" not in result.stderr
 
 
 def test_missing_policy_fails_loud(tmp_path):

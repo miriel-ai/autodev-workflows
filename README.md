@@ -197,7 +197,11 @@ The check sees ARG *defaults* only, so the build must not override a base-image
 ARG with `--build-arg`, and it must pull fresh (`pull: true`) so a floating tag
 like `22-alpine` resolves to the current patch release. A tag with fewer
 components than its floor (`22-alpine`) floats to the newest release of that
-line and passes; `22.5` does not.
+line and passes; `22.5` does not. Digest-bearing references (`name@sha256:...`,
+with or without a tag) are rejected: Docker resolves the digest and ignores the
+tag, so the version cannot be verified until digests come from an approved
+mirror. `ONBUILD` triggers are checked too, with any `--from` operand treated as
+an image.
 
 To bump the policy: edit `policy/base-images.yml` (raise a floor, widen a
 `tag_pattern`, add an image), increment `version`, add or adjust a fixture in

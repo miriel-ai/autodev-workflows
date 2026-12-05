@@ -13,6 +13,7 @@ FROM and an unparseable FROM are all failures.
 from __future__ import annotations
 
 import argparse
+import csv
 import glob
 import os
 import re
@@ -30,6 +31,8 @@ _DIGEST_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[+._-][A-Za-z][A-Za-z0-9]*)*:[0
 _STAGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*")
 _VAR_RE = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(?:(:?[-+])([^}]*))?\})")
 _HEREDOC_RE = re.compile(r"<<(-?)\s*([\"']?)([A-Za-z_]\w*)\2")
+_TOKEN_RE = re.compile(r'(?:[^\s"]|"[^"]*")+')
+_DIRECTIVES = ("syntax", "escape", "check")
 
 
 class PolicyError(Exception):
@@ -94,16 +97,23 @@ class Policy:
                 if "version" not in pattern.groupindex:
                     raise PolicyError(f"{source}: image '{name}': 'min_version' needs a (?P<version>...) group in 'tag_pattern'")
                 floor = _version_tuple(floor)
+            examples = entry.get("examples")
+            if examples is not None and not isinstance(examples, list):
+                raise PolicyError(f"{source}: image '{name}': 'examples' must be a list")
+            examples = [str(e) for e in examples or []]
             if name in self.images:
                 raise PolicyError(f"{source}: image '{name}' is listed twice")
             self.images[name] = {
                 "pattern": pattern,
                 "floor": floor,
                 "floor_text": entry.get("min_version"),
-                "examples": [str(e) for e in entry.get("examples") or []],
+                "examples": examples,
             }
+        banned = data.get("banned")
+        if banned is not None and not isinstance(banned, list):
+            raise PolicyError(f"{source}: 'banned' must be a list")
         self.banned: dict[str, str] = {}
-        for entry in data.get("banned") or []:
+        for entry in banned or []:
             if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
                 raise PolicyError(f"{source}: every banned entry needs a string 'name'")
             self.banned[entry["name"]] = str(entry.get("reason") or "banned by policy")
@@ -138,9 +148,9 @@ class Policy:
         spec = self.images.get(name)
         if spec is None:
             return f"'{name}' is not an allowed base image"
+        if has_digest:
+            return f"'{name}' is pinned by digest; Docker resolves the digest and ignores the tag, so the allowed version cannot be verified (use an allowed tag without @digest)"
         if tag is None:
-            if has_digest:
-                return f"'{name}' is pinned by digest only; add an allowed tag (name:tag@digest) so the version can be checked"
             return f"'{name}' has no tag (implicit :latest is not allowed)"
         match = spec["pattern"].fullmatch(tag)
         if match is None:
@@ -231,6 +241,45 @@ def _parse_arg(rest: str, known: dict[str, str], line: int) -> dict[str, str | N
     return result
 
 
+def _split_instruction(instruction: str, line: int) -> tuple[str, str, bool]:
+    """Return (INSTRUCTION, operands, is_onbuild); ONBUILD is unwrapped to its trigger."""
+    parts = instruction.split(None, 1)
+    instr, rest = parts[0].upper(), (parts[1] if len(parts) > 1 else "")
+    if instr != "ONBUILD":
+        return instr, rest, False
+    inner = rest.split(None, 1)
+    if not inner or inner[0].upper() in ("ONBUILD", "FROM", "MAINTAINER"):
+        raise DockerfileError(line, "ONBUILD needs a trigger instruction other than ONBUILD, FROM or MAINTAINER")
+    return inner[0].upper(), (inner[1] if len(inner) > 1 else ""), True
+
+
+def _heredocs(instruction: str) -> list[tuple[str, str]]:
+    """Return (dash, word) for each real heredoc operand, ignoring << inside quotes."""
+    found = []
+    quote = ""
+    i = 0
+    while i < len(instruction):
+        c = instruction[i]
+        if quote:
+            if c == quote:
+                quote = ""
+            elif c == "\\" and quote == '"':
+                i += 1
+        elif c in "\"'":
+            quote = c
+        elif c == "\\":
+            i += 1
+        elif instruction.startswith("<<<", i):
+            i += 2
+        elif instruction.startswith("<<", i):
+            m = _HEREDOC_RE.match(instruction, i)
+            if m:
+                found.append((m.group(1), m.group(3)))
+                i = m.end() - 1
+        i += 1
+    return found
+
+
 def _logical_lines(text: str) -> list[tuple[int, str]]:
     """Return (first line number, instruction text) with continuations joined.
 
@@ -240,11 +289,11 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
     lines = text.splitlines()
     escape = "\\"
     for raw in lines:
-        m = re.fullmatch(r"\s*#\s*([A-Za-z]+)\s*=\s*(\S+)\s*", raw)
-        if not m:
-            break
+        m = re.fullmatch(r"\s*#\s*([A-Za-z][A-Za-z0-9]*)\s*=\s*(\S+)\s*", raw)
+        if not m or m.group(1).lower() not in _DIRECTIVES:
+            break  # the first ordinary comment, blank line or instruction ends the directives
         if m.group(1).lower() == "escape":
-            if m.group(2) not in ("\\", "`"):
+            if m.group(2) not in ("\\", "\x60"):
                 raise DockerfileError(1, f"unsupported escape directive '{m.group(2)}'")
             escape = m.group(2)
     out: list[tuple[int, str]] = []
@@ -261,16 +310,17 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
             i += 1
             if parts and (not piece.strip() or piece.lstrip().startswith("#")):
                 continue  # blank or comment line inside a continuation
+            if piece.endswith(escape * 2):
+                raise DockerfileError(i, "line ends in an escaped escape character; Docker and the shell read it differently, so it is not checked")
             if piece.endswith(escape):
-                parts.append(piece[:-1])
+                parts.append(piece[:-1])  # an escaped newline joins the pieces with nothing in between
                 continue
             parts.append(piece)
             break
-        instruction = " ".join(p.strip() for p in parts)
+        instruction = "".join(parts).strip()
         out.append((start, instruction))
-        if instruction.split(None, 1)[0].upper() in ("RUN", "COPY", "ADD"):
-            for m in _HEREDOC_RE.finditer(instruction):
-                dash, word = m.group(1), m.group(3)
+        if _split_instruction(instruction, start)[0] in ("RUN", "COPY", "ADD"):
+            for dash, word in _heredocs(instruction):
                 while i < len(lines):
                     body = lines[i].lstrip("\t") if dash else lines[i]
                     i += 1
@@ -284,16 +334,43 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
 def _from_refs(instr: str, rest: str, line: int) -> list[str]:
     """Image operands of a COPY --from= or RUN --mount=...from= instruction."""
     refs = []
-    for token in rest.split():
-        if not token.startswith("--"):
+    pos = 0
+    while True:
+        while pos < len(rest) and rest[pos].isspace():
+            pos += 1
+        if not rest.startswith("--", pos):
             break
-        if instr == "COPY" and token.lower().startswith("--from="):
-            refs.append(token.split("=", 1)[1])
-        elif instr == "RUN" and token.lower().startswith("--mount="):
-            for field in token.split("=", 1)[1].split(","):
-                if field.lower().startswith("from="):
-                    refs.append(field.split("=", 1)[1])
+        m = _TOKEN_RE.match(rest, pos)
+        if m.end() < len(rest) and not rest[m.end()].isspace():
+            raise DockerfileError(line, f"unbalanced quote in flag near '{rest[pos:pos + 40]}'")
+        pos = m.end()
+        key, _, value = m.group(0).partition("=")
+        key = key.lower()
+        if instr == "COPY" and key == "--from":
+            refs.append(value.strip('"'))
+        elif instr == "RUN" and key == "--mount":
+            try:
+                fields = next(csv.reader([value], strict=True), [])
+            except csv.Error as exc:
+                raise DockerfileError(line, f"cannot parse --mount option '{value}': {exc}") from exc
+            refs.extend(v for k, _, v in (f.partition("=") for f in fields) if k.strip().lower() == "from")
     return refs
+
+
+def _parse_from(rest: str, line: int) -> tuple[str, str]:
+    """Return (image operand, stage alias or '') of a FROM instruction."""
+    tokens = rest.split()
+    while tokens and tokens[0].startswith("--"):
+        if not tokens[0].lower().startswith("--platform="):
+            raise DockerfileError(line, f"unsupported FROM flag '{tokens[0]}'")
+        tokens.pop(0)
+    if len(tokens) == 1:
+        return tokens[0], ""
+    if len(tokens) == 3 and tokens[1].upper() == "AS":
+        if not _STAGE_RE.fullmatch(tokens[2]):
+            raise DockerfileError(line, f"invalid stage name '{tokens[2]}'")
+        return tokens[0], tokens[2]
+    raise DockerfileError(line, f"cannot parse FROM operands '{rest}' (expected: FROM [--platform=P] image[:tag] [AS name])")
 
 
 def check_text(text: str, policy: Policy) -> tuple[list[tuple[int, str, str]], int]:
@@ -316,11 +393,13 @@ def check_text(text: str, policy: Policy) -> tuple[list[tuple[int, str, str]], i
         if reason:
             problems.append((line, raw if raw == resolved else f"{raw} -> {resolved}", reason))
 
-    for line, instruction in _logical_lines(text):
-        parts = instruction.split(None, 1)
-        instr = parts[0].upper()
-        rest = parts[1] if len(parts) > 1 else ""
-        if instr == "ARG":
+    instructions = [(line, *_split_instruction(instr, line)) for line, instr in _logical_lines(text)]
+    # COPY --from / RUN --mount may name a stage declared later in the file.
+    froms = [_parse_from(rest, line) for line, instr, rest, _ in instructions if instr == "FROM"]
+    all_stages = {alias.lower() for _, alias in froms if alias}
+
+    for line, instr, rest, onbuild in instructions:
+        if instr == "ARG" and not onbuild:
             declared = _parse_arg(rest, stage_args if seen_from else global_args, line)
             for name, value in declared.items():
                 if not seen_from:
@@ -332,19 +411,7 @@ def check_text(text: str, policy: Policy) -> tuple[list[tuple[int, str, str]], i
                     stage_args[name] = global_args[name]
             continue
         if instr == "FROM":
-            tokens = rest.split()
-            while tokens and tokens[0].startswith("--"):
-                if not tokens[0].lower().startswith("--platform="):
-                    raise DockerfileError(line, f"unsupported FROM flag '{tokens[0]}'")
-                tokens.pop(0)
-            if len(tokens) == 1:
-                ref, alias = tokens[0], ""
-            elif len(tokens) == 3 and tokens[1].upper() == "AS":
-                ref, alias = tokens[0], tokens[2]
-                if not _STAGE_RE.fullmatch(alias):
-                    raise DockerfileError(line, f"invalid stage name '{alias}'")
-            else:
-                raise DockerfileError(line, f"cannot parse FROM operands '{rest}' (expected: FROM [--platform=P] image[:tag] [AS name])")
+            ref, alias = _parse_from(rest, line)
             seen_from = True
             stage_args = {}
             # An earlier stage of this file, or scratch, needs no check.
@@ -359,10 +426,12 @@ def check_text(text: str, policy: Policy) -> tuple[list[tuple[int, str, str]], i
             raise DockerfileError(line, f"{instr} before the first FROM (only ARG may come first)")
         if instr in ("COPY", "RUN"):
             for ref in _from_refs(instr, rest, line):
-                if ref.lower() in stages or (ref.isdigit() and int(ref) < len(stages)):
+                # An ONBUILD trigger runs in a later build, whose stage names are unknown here:
+                # treat its operand as an image.
+                if not onbuild and (ref.lower() in all_stages or (ref.isdigit() and int(ref) < len(froms))):
                     continue
                 resolved = _substitute(ref, stage_args, line)
-                if resolved.lower() not in stages:
+                if onbuild or resolved.lower() not in all_stages:
                     judge(line, ref, resolved)
     if not seen_from:
         raise DockerfileError(1, "no FROM instruction found")
@@ -375,7 +444,7 @@ def check_text(text: str, policy: Policy) -> tuple[list[tuple[int, str, str]], i
 def _report(path: str, line: int, message: str) -> None:
     if os.environ.get("GITHUB_ACTIONS") == "true":
         esc = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-        prop = path.replace("%", "%25").replace(",", "%2C").replace(":", "%3A")
+        prop = path.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(",", "%2C").replace(":", "%3A")
         print(f"::error file={prop},line={line}::{esc}", file=sys.stderr)
     else:
         print(f"{path}:{line}: {message}", file=sys.stderr)
