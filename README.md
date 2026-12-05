@@ -161,6 +161,50 @@ of its own and never prints the token. The full lane
 (minting tokens, scopes, the prod rule) is documented in miriel-infra's
 `docs/tolgalen-deploy-tokens.md` (miriel-internal).
 
+### `check-dockerfile.yml`
+
+Fails the calling job when a Dockerfile's base image is not on the allowlist.
+Used by the App Builder lane (generated apps in `miriel-apps`), but it is
+runtime-agnostic: it only reads Dockerfiles.
+
+```yaml
+  check-dockerfile:
+    permissions:
+      contents: read
+    uses: miriel-ai/autodev-workflows/.github/workflows/check-dockerfile.yml@v1
+    with:
+      paths: "*/Dockerfile"   # globs, whitespace-separated; default "**/Dockerfile"
+      # workflows_ref: v1     # where the script + policy come from; keep equal to the @ref above
+```
+
+A glob that matches nothing, an unreadable file and an unparseable `FROM` fail
+the job just like a rejected image; nothing passes quietly. The same check runs
+locally: `python check_dockerfile.py path/to/Dockerfile` (needs PyYAML).
+
+#### Base-image policy
+
+The allowlist is `policy/base-images.yml` (it carries a `version` field). It
+is a **tag allowlist**: each entry names an image, a `tag_pattern` regex and an
+optional `min_version` floor; `banned` entries (PHP, WordPress) only sharpen the
+rejection message. Every `FROM` is checked, plus `COPY --from=<image>` and
+`RUN --mount=from=<image>`; stage references (`FROM build`) and `scratch` are
+fine, and an `ARG`-driven `FROM` is resolved from the ARG defaults declared
+before the first `FROM` or rejected with the reason. The allowlist today: node
+>= 22.23.4, python >= 3.11 slim, nginx alpine and
+`nginxinc/nginx-unprivileged` alpine. PHP is banned outright.
+
+The check sees ARG *defaults* only, so the build must not override a base-image
+ARG with `--build-arg`, and it must pull fresh (`pull: true`) so a floating tag
+like `22-alpine` resolves to the current patch release. A tag with fewer
+components than its floor (`22-alpine`) floats to the newest release of that
+line and passes; `22.5` does not.
+
+To bump the policy: edit `policy/base-images.yml` (raise a floor, widen a
+`tag_pattern`, add an image), increment `version`, add or adjust a fixture in
+`tests/fixtures/` plus its row in `tests/test_check_dockerfile.py`, and run
+`pytest`. The change reaches callers when the `v1` tag is moved; callers pinned
+to a `v1.x.y` tag keep the old policy until they bump.
+
 ## Versioning
 
 Pin to the moving major tag:
@@ -169,7 +213,8 @@ Pin to the moving major tag:
 uses: miriel-ai/autodev-workflows/.github/workflows/cleanup-ecr-tags.yml@v1
 ```
 
-`v1` tracks the latest `v1.x.y` release (`v1.2.0` added `tolgalen-release.yml`).
+`v1` tracks the latest `v1.x.y` release (`v1.2.0` added `tolgalen-release.yml`;
+the release after it adds `check-dockerfile.yml`).
 Pin a specific `v1.x.y` tag instead if you need an immutable reference.
 
 ## What is *not* here
@@ -180,7 +225,7 @@ deploy-controller now renders that surface (every routed host — dashboard,
 `-api`, `-anor`) and posts it **server-side via its GitHub App, for every
 org**. There is nothing left for a calling repo to mirror, so the workflow has
 been retired. Only workflows that *must* run in the caller's own CI (the ECR
-tag cleanup and the Tol Galen release above) live in this public repo.
+tag cleanup, the Tol Galen release and the Dockerfile check above) live in this public repo.
 
 ## Full model
 
