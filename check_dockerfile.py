@@ -303,7 +303,12 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
     Comments, blank lines and heredoc bodies are dropped; the escape parser
     directive is honoured.
     """
-    lines = text.splitlines()
+    # Docker splits on LF only. Any other line or control character could be read as a line
+    # break by one parser and not the other, so refuse the file instead of picking a reading.
+    bad = re.search(r"\r(?!\n)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]", text)
+    if bad:
+        raise DockerfileError(text.count("\n", 0, bad.start()) + 1, f"unsupported control or line-separator character U+{ord(bad.group()):04X}")
+    lines = [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n")]
     escape = "\\"
     for raw in lines:
         m = re.fullmatch(r"\s*#\s*([A-Za-z][A-Za-z0-9]*)\s*=\s*(\S+)\s*", raw)
@@ -355,24 +360,31 @@ def _from_refs(instr: str, rest: str, line: int) -> list[str]:
     while True:
         while pos < len(rest) and rest[pos].isspace():
             pos += 1
-        if not rest.startswith("--", pos):
-            break
         m = _TOKEN_RE.match(rest, pos)
+        if not m:
+            if pos < len(rest):
+                raise DockerfileError(line, f"unbalanced quote near '{rest[pos:pos + 40]}'")
+            break
+        token = m.group(0)
         if m.end() < len(rest) and not rest[m.end()].isspace():
-            raise DockerfileError(line, f"unbalanced quote in flag near '{rest[pos:pos + 40]}'")
+            raise DockerfileError(line, f"unbalanced quote near '{rest[pos:pos + 40]}'")
         pos = m.end()
-        key, _, value = m.group(0).partition("=")
-        key = key.lower()
+        # Quotes may wrap any part of a flag, its name included: decode the whole token first.
         try:
-            unquoted = " ".join(shlex.split(value))  # the flag value with shell-style quotes removed
+            decoded = " ".join(shlex.split(token)) if re.search("[\"']", token) else token
         except ValueError as exc:
-            raise DockerfileError(line, f"cannot parse flag value '{value}': {exc}") from exc
+            raise DockerfileError(line, f"cannot parse '{token}': {exc}") from exc
+        if not decoded.startswith("--"):
+            break
+        key, _, unquoted = decoded.partition("=")
+        key = key.lower()
+        raw_key, _, raw_value = token.partition("=")
         if instr == "COPY" and key == "--from":
             refs.append(unquoted)
         elif instr == "RUN" and key == "--mount":
             # Quotes may wrap the whole value or single CSV fields; read it both ways and check every
             # image either reading names.
-            for variant in {value, unquoted}:
+            for variant in {unquoted} | ({raw_value} if raw_key.lower() == "--mount" else set()):
                 try:
                     fields = next(csv.reader([variant], strict=True), [])
                 except csv.Error as exc:
@@ -477,7 +489,7 @@ def _report(path: str, line: int, message: str) -> None:
 def check_file(path: str, policy: Policy) -> bool:
     """Check one Dockerfile, reporting to stderr. True when it is clean."""
     try:
-        with open(path, encoding="utf-8-sig") as fh:
+        with open(path, encoding="utf-8-sig", newline="") as fh:
             text = fh.read()
     except (OSError, UnicodeDecodeError) as exc:
         _report(path, 1, f"cannot read Dockerfile: {exc}")
