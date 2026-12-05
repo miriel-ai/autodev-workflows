@@ -17,6 +17,7 @@ import csv
 import glob
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -30,7 +31,13 @@ _TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 _DIGEST_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[+._-][A-Za-z][A-Za-z0-9]*)*:[0-9a-fA-F]{32,}")
 _STAGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*")
 _VAR_RE = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(?:(:?[-+])([^}]*))?\})")
-_HEREDOC_RE = re.compile(r"<<(-?)\s*([\"']?)([A-Za-z_]\w*)\2")
+# The only heredoc form accepted: <<NAME, <<-NAME, <<"NAME" or <<'NAME', starting a word and ending
+# at whitespace. Any other << outside quotes is rejected rather than guessed at.
+_HEREDOC_RE = re.compile(r"<<(-?)([\"']?)([A-Za-z_][A-Za-z0-9_]*)\2(?=\s|$)")
+_UNRESOLVED = "\0unresolved"  # an ARG default this check could not evaluate
+_AUTO_ARGS = frozenset(
+    f"{side}{what}" for side in ("BUILD", "TARGET") for what in ("PLATFORM", "OS", "ARCH", "VARIANT")
+)  # set by the builder, not by the Dockerfile
 _TOKEN_RE = re.compile(r'(?:[^\s"]|"[^"]*")+')
 _DIRECTIVES = ("syntax", "escape", "check")
 
@@ -200,7 +207,11 @@ def _substitute(text: str, args: dict[str, str], line: int) -> str:
     def repl(m: re.Match) -> str:
         name = m.group(1) or m.group(2)
         op, word = m.group(3), m.group(4) or ""
+        if name in _AUTO_ARGS:
+            raise DockerfileError(line, f"'{m.group(0)}' depends on {name}, which the builder sets per platform; write the image out")
         value = args.get(name)
+        if value == _UNRESOLVED:
+            raise DockerfileError(line, f"'{m.group(0)}' uses ARG '{name}', whose default this check cannot resolve")
         if op == "-":
             return word if value is None else value
         if op == ":-":
@@ -235,7 +246,7 @@ def _parse_arg(rest: str, known: dict[str, str], line: int) -> dict[str, str | N
             try:
                 result[name] = _substitute(value, known, line)
             except DockerfileError:
-                result[name] = None  # unusable default; a FROM that needs it fails loudly
+                result[name] = _UNRESOLVED  # a FROM that uses it fails loudly
         else:
             result[name] = None
     return result
@@ -253,8 +264,12 @@ def _split_instruction(instruction: str, line: int) -> tuple[str, str, bool]:
     return inner[0].upper(), (inner[1] if len(inner) > 1 else ""), True
 
 
-def _heredocs(instruction: str) -> list[tuple[str, str]]:
-    """Return (dash, word) for each real heredoc operand, ignoring << inside quotes."""
+def _heredocs(instruction: str, line: int) -> list[tuple[str, str]]:
+    """Return (dash, word) for each heredoc operand; << inside quotes is ignored.
+
+    A << outside quotes that is not a plain heredoc at the start of a word is an error: Docker
+    and the shell disagree about such forms, and guessing wrong would hide a FROM.
+    """
     found = []
     quote = ""
     i = 0
@@ -273,9 +288,11 @@ def _heredocs(instruction: str) -> list[tuple[str, str]]:
             i += 2
         elif instruction.startswith("<<", i):
             m = _HEREDOC_RE.match(instruction, i)
-            if m:
-                found.append((m.group(1), m.group(3)))
-                i = m.end() - 1
+            word_start = instruction[:i].rstrip("0123456789")
+            if not m or (word_start and not word_start[-1].isspace()):
+                raise DockerfileError(line, f"unsupported heredoc form near '{instruction[max(0, i - 10):i + 20]}' (use <<NAME or <<-NAME as a separate word)")
+            found.append((m.group(1), m.group(3)))
+            i = m.end() - 1
         i += 1
     return found
 
@@ -320,11 +337,11 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
         instruction = "".join(parts).strip()
         out.append((start, instruction))
         if _split_instruction(instruction, start)[0] in ("RUN", "COPY", "ADD"):
-            for dash, word in _heredocs(instruction):
+            for dash, word in _heredocs(instruction, start):
                 while i < len(lines):
                     body = lines[i].lstrip("\t") if dash else lines[i]
                     i += 1
-                    if body.rstrip() == word:
+                    if body == word:  # exact: trailing whitespace makes it data
                         break
                 else:
                     raise DockerfileError(start, f"heredoc <<{word} is never terminated")
@@ -346,14 +363,21 @@ def _from_refs(instr: str, rest: str, line: int) -> list[str]:
         pos = m.end()
         key, _, value = m.group(0).partition("=")
         key = key.lower()
+        try:
+            unquoted = " ".join(shlex.split(value))  # the flag value with shell-style quotes removed
+        except ValueError as exc:
+            raise DockerfileError(line, f"cannot parse flag value '{value}': {exc}") from exc
         if instr == "COPY" and key == "--from":
-            refs.append(value.strip('"'))
+            refs.append(unquoted)
         elif instr == "RUN" and key == "--mount":
-            try:
-                fields = next(csv.reader([value], strict=True), [])
-            except csv.Error as exc:
-                raise DockerfileError(line, f"cannot parse --mount option '{value}': {exc}") from exc
-            refs.extend(v for k, _, v in (f.partition("=") for f in fields) if k.strip().lower() == "from")
+            # Quotes may wrap the whole value or single CSV fields; read it both ways and check every
+            # image either reading names.
+            for variant in {value, unquoted}:
+                try:
+                    fields = next(csv.reader([variant], strict=True), [])
+                except csv.Error as exc:
+                    raise DockerfileError(line, f"cannot parse --mount option '{variant}': {exc}") from exc
+                refs.extend(v for k, _, v in (f.partition("=") for f in fields) if k.strip().lower() == "from")
     return refs
 
 
@@ -453,7 +477,7 @@ def _report(path: str, line: int, message: str) -> None:
 def check_file(path: str, policy: Policy) -> bool:
     """Check one Dockerfile, reporting to stderr. True when it is clean."""
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8-sig") as fh:
             text = fh.read()
     except (OSError, UnicodeDecodeError) as exc:
         _report(path, 1, f"cannot read Dockerfile: {exc}")

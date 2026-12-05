@@ -202,6 +202,10 @@ with or without a tag) are rejected: Docker resolves the digest and ignores the
 tag, so the version cannot be verified until digests come from an approved
 mirror. `ONBUILD` triggers are checked too, with any `--from` operand treated as
 an image.
+The checker fails closed where Docker and the shell could disagree: a heredoc other
+than a plain `<<NAME` / `<<-NAME` word, an ARG default it cannot evaluate, and
+any use of the builder-set platform ARGs (`TARGETARCH` and friends) in a `FROM`
+are rejected rather than guessed at.
 
 To bump the policy: edit `policy/base-images.yml` (raise a floor, widen a
 `tag_pattern`, add an image), increment `version`, add or adjust a fixture in
