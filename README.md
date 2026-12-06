@@ -161,6 +161,104 @@ of its own and never prints the token. The full lane
 (minting tokens, scopes, the prod rule) is documented in miriel-infra's
 `docs/tolgalen-deploy-tokens.md` (miriel-internal).
 
+### `check-dockerfile.yml` (upcoming)
+
+> **Not available yet.** The reusable workflow lands in a follow-up PR and is
+> usable once the `v1` tag is moved after that PR merges. The policy and checker
+> below are already in this repo and run locally.
+
+Fails the calling job when a Dockerfile's base image is not on the allowlist.
+Used by the App Builder lane (generated apps in `miriel-apps`), but it is
+runtime-agnostic: it only reads Dockerfiles.
+
+```yaml
+  check-dockerfile:
+    permissions:
+      contents: read
+    uses: miriel-ai/autodev-workflows/.github/workflows/check-dockerfile.yml@v1
+    with:
+      paths: "*/Dockerfile"   # globs, whitespace-separated; default "**/Dockerfile"
+      # workflows_ref: v1     # where the script + policy come from; keep equal to the @ref above
+```
+
+The same check runs locally: `python check_dockerfile.py path/to/Dockerfile` (needs PyYAML).
+
+#### Base-image policy
+
+The allowlist is `policy/base-images.yml` (it carries a `version` field). It is a tag
+allowlist: each entry names an image, a `tag_pattern` regex and an optional
+`min_version` floor; `banned` entries (PHP, WordPress) only sharpen the rejection
+message. Today: node >= 22.23.4, python >= 3.11 slim, nginx alpine and
+`nginxinc/nginx-unprivileged` alpine. PHP is banned outright.
+
+**Pinning.** node and python must pin the full patch version
+(`node:22.23.4-alpine`); a floating tag such as `node:22-alpine3.20` fails with "pin the
+patch version", because it can resolve to an old release. A reference with an
+`@sha256:` digest is accepted for any listed image: the digest is the pin. The
+checker cannot tell which version a digest is, so confirming the resolved base
+after the build is a separate, later step. Build with `pull: true` so floating nginx
+tags are current.
+
+**Fail closed.** The checker reads a narrow Dockerfile grammar and rejects, with
+a reason, anything outside it. A construct it cannot read exactly is a false
+reject ("simplify your Dockerfile"), never a pass. Rejected:
+
+- parser directives: `# syntax=`, `# escape=`, and any `# name=value` comment before the first
+  instruction (the default Dockerfile frontend is the only one supported);
+- heredocs and any other `<<` in `RUN`, `COPY`, `ADD`; `ONBUILD`; unknown instructions;
+- anything that is not ASCII (any byte >= 0x80, including a BOM or a non-breaking space), any
+  control character other than tab and LF (CR only inside CRLF), lines ending in a doubled
+  backslash, and a backslash followed by spaces or tabs at the end of a line (a line
+  continues only when its last byte is the backslash);
+- a `FROM` that is not `FROM [--platform=<literal>] IMAGE [AS name]` with one unquoted
+  `[registry/]name[:tag][@digest]` image. `--platform` takes a literal only
+  (`--platform=linux/amd64`; `$BUILDPLATFORM` is rejected). The image may use `$NAME` or
+  `${NAME}` only for an `ARG` declared before the first `FROM` with a plain literal
+  default (no quotes, no expansions); the builder-set platform ARGs never qualify;
+- `COPY`/`ADD --from=` and `RUN --mount=...from=` operands that are not a literal
+  stage name, stage index or image. Every leading `--` word on `FROM`, `COPY`, `ADD` and `RUN`
+  must be exactly `--lowercase-name=value`, with no space, quote or backslash in the value,
+  and a word that would become such a flag once Docker removes quotes or backslashes is
+  rejected too. That also rejects boolean flags such as `COPY --link` (use a plain
+  `--name=value` form or drop the flag).
+
+Every image left after parsing, `FROM` and `--from` operands alike, must be on the
+allowlist. Stage references (including forward ones in `--from`) and `scratch` are
+fine. The check sees ARG defaults only, so the build must not override a
+base-image ARG with `--build-arg`.
+
+#### Known limits (advisory)
+
+This checker is an advisory pre-check, not a security boundary. A Dockerfile parser
+cannot match BuildKit exactly, and review rounds 1 to 6 kept finding bypasses. The
+classes found so far, one line each:
+
+- Parser fidelity against BuildKit: line continuations, heredocs, quoting and
+  backslash escapes in flags, Unicode whitespace and line separators. The fail-closed
+  grammar above turns most of these into false rejects, but it is a denylist of shapes
+  and cannot be proven complete.
+- Untrusted `# syntax=` frontends: BuildKit runs the named image instead of its own
+  parser, so any frontend can ignore every `FROM` checked here. All directives are now
+  rejected, but only by this checker.
+- Sequential `ARG` expansion: multi-operand `ARG` lines, defaults that reference earlier
+  ARGs, builder-set platform ARGs and overrides all change what a `FROM` resolves to.
+  Only plain literal defaults are accepted now.
+- Mount and `--from` indices: a bare number is a stage index for `COPY`/`ADD --from` but
+  an image reference for `RUN --mount=from=`.
+- Digests: a digest-pinned reference is accepted as its own pin, and the checker cannot
+  tell which version the digest is.
+
+The enforcing gate is the post-build check of the resolved base image (MIR-2836), not this
+checker. Do not rely on it to keep a banned image out.
+
+To bump the policy: edit `policy/base-images.yml` (raise a floor, widen a
+`tag_pattern`, add an image), increment `version`, and run `pytest`. The tests derive their
+node and python versions from the policy floors, so a floor bump needs no test
+edits; a new image or tag shape needs a row in the `ALLOWED`/`REJECTED` tables (and
+the tag matrix at the bottom) in `tests/test_check_dockerfile.py`. The change reaches
+callers when the `v1` tag is moved; callers pinned to a `v1.x.y` tag keep the old
+policy until they bump.
+
 ## Versioning
 
 Pin to the moving major tag:
@@ -169,7 +267,8 @@ Pin to the moving major tag:
 uses: miriel-ai/autodev-workflows/.github/workflows/cleanup-ecr-tags.yml@v1
 ```
 
-`v1` tracks the latest `v1.x.y` release (`v1.2.0` added `tolgalen-release.yml`).
+`v1` tracks the latest `v1.x.y` release (`v1.2.0` added `tolgalen-release.yml`;
+the release after it adds `check-dockerfile.yml`).
 Pin a specific `v1.x.y` tag instead if you need an immutable reference.
 
 ## What is *not* here
@@ -180,7 +279,7 @@ deploy-controller now renders that surface (every routed host — dashboard,
 `-api`, `-anor`) and posts it **server-side via its GitHub App, for every
 org**. There is nothing left for a calling repo to mirror, so the workflow has
 been retired. Only workflows that *must* run in the caller's own CI (the ECR
-tag cleanup and the Tol Galen release above) live in this public repo.
+tag cleanup, the Tol Galen release and the Dockerfile check above) live in this public repo.
 
 ## Full model
 
