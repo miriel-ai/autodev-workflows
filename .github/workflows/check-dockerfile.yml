@@ -1,5 +1,9 @@
-# Reusable workflow: fail the job when a Dockerfile's base image is not on the
-# allowlist (policy/base-images.yml in this repo).
+# Reusable workflow: report Dockerfiles whose base image is not on the allowlist
+# (policy/base-images.yml in this repo). ADVISORY: the job runs with
+# continue-on-error, so a rejection shows up as an annotation and a failed step but
+# does not fail the calling workflow. A Dockerfile parser cannot match BuildKit
+# exactly, so this check is not the enforcing gate; that is the post-build check of
+# the resolved base image (MIR-2836).
 #
 # Public, cross-org-callable. Reference it from a calling repo's own CI as:
 #   uses: miriel-ai/autodev-workflows/.github/workflows/check-dockerfile.yml@v1
@@ -8,7 +12,7 @@
 # from this repo at `workflows_ref` (a reusable workflow does not get its own
 # repo's files on the runner), and runs the script over the `paths` globs. A
 # glob that matches nothing, an unreadable Dockerfile and an unparseable FROM
-# all fail the job, the same as a rejected image.
+# fail the step, the same as a rejected image.
 name: Check Dockerfile base images (reusable)
 
 on:
@@ -34,8 +38,9 @@ on:
 
 jobs:
   check:
-    name: Check Dockerfile base images
+    name: Check Dockerfile base images (advisory)
     runs-on: ubuntu-latest
+    continue-on-error: true  # advisory; see the header
     permissions:
       contents: read
     steps:

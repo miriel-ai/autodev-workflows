@@ -161,13 +161,14 @@ of its own and never prints the token. The full lane
 (minting tokens, scopes, the prod rule) is documented in miriel-infra's
 `docs/tolgalen-deploy-tokens.md` (miriel-internal).
 
-### `check-dockerfile.yml` (upcoming)
+### `check-dockerfile.yml`
 
-> **Not available yet.** The reusable workflow lands in a follow-up PR and is
-> usable once the `v1` tag is moved after that PR merges. The policy and checker
-> below are already in this repo and run locally.
+> **Advisory.** The job runs with `continue-on-error`: a rejection is reported as an
+> annotation and a failed step but does not fail the calling workflow. A Dockerfile
+> parser cannot match BuildKit exactly, so the enforcing gate is a post-build check of
+> the resolved base image, not this workflow.
 
-Fails the calling job when a Dockerfile's base image is not on the allowlist.
+Reports Dockerfiles whose base image is not on the allowlist.
 Used by the App Builder lane (generated apps in `miriel-apps`), but it is
 runtime-agnostic: it only reads Dockerfiles.
 
