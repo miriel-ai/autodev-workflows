@@ -261,6 +261,7 @@ untagged by digest and before it is tagged:
 ```bash
 docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Provenance}}' > provenance.json
 docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Image}}'      > image.json
+python -m pip install "pyyaml>=6"   # the checker's only dependency
 python scripts/check_resolved_base.py --provenance provenance.json --image image.json
 ```
 

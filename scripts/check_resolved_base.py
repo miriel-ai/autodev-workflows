@@ -41,10 +41,13 @@ _PURL = "pkg:docker/"
 _PLATFORM_KEY = re.compile(r"[a-z0-9]+/[a-z0-9]+(?:/[a-z0-9]+)?")
 
 
-def docker_materials(doc: object) -> tuple[bool, list[str]]:
-    """Walk any provenance shape. Returns (a materials list was found, docker image purls)."""
+def docker_materials(doc: object) -> tuple[bool, list[str], list[str]]:
+    """Walk any provenance shape. Returns (a materials list was found, docker image purls,
+    other package-URL materials). A pkg: material that is not a docker image (pkg:oci, for an
+    OCI-layout named context) is an image input this gate cannot judge, so it is reported."""
     found = False
     purls: list[str] = []
+    unsupported: list[str] = []
 
     def walk(node: object) -> None:
         nonlocal found
@@ -56,13 +59,15 @@ def docker_materials(doc: object) -> tuple[bool, list[str]]:
                         uri = item.get("uri") if isinstance(item, dict) else None
                         if isinstance(uri, str) and uri.startswith(_PURL):
                             purls.append(uri)
+                        elif isinstance(uri, str) and uri.startswith("pkg:"):
+                            unsupported.append(uri)
                 walk(value)
         elif isinstance(node, list):
             for item in node:
                 walk(item)
 
     walk(doc)
-    return found, purls
+    return found, purls, unsupported
 
 
 def purl_to_ref(purl: str) -> str:
@@ -85,12 +90,17 @@ def _is_platform_map(doc: object) -> bool:
 
 def check_one(doc: object, policy: cd.Policy) -> tuple[list[str], list[str]]:
     """One platform's provenance. Returns (problems, accepted image purls)."""
-    found, purls = docker_materials(doc)
+    found, purls, unsupported = docker_materials(doc)
     if not found:
         return ["no provenance materials in the build's attestation; the resolved base image cannot be read"], []
+    problems: list[str] = [
+        f"unsupported image input '{uri}': only docker registry images can be checked against the policy"
+        for uri in sorted(set(unsupported))
+    ]
     if not purls:
-        return ["the provenance names no docker base image (a build FROM scratch only?); nothing to verify"], []
-    problems, accepted = [], []
+        problems.append("the provenance names no docker base image (a build FROM scratch only?); nothing to verify")
+        return problems, []
+    accepted: list[str] = []
     for purl in sorted(set(purls)):
         try:
             name, tag, has_digest = cd._split_image(purl_to_ref(purl))

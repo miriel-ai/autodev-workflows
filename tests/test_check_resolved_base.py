@@ -19,6 +19,29 @@ import check_resolved_base as gate
 ROOT = Path(__file__).resolve().parent.parent
 POLICY = cd.Policy.load(ROOT / "policy/base-images.yml")
 SHA = "sha256:" + "ab" * 32
+
+
+def _floor(name):
+    parts = list(POLICY.images[name]["floor"])
+    return parts + [0] * (3 - len(parts))
+
+
+def below(floor):
+    """The version just under a floor: one patch down, else one minor down, else the previous major."""
+    major, minor, patch = floor
+    if patch:
+        return [major, minor, patch - 1]
+    return [major, minor - 1, 99] if minor else [major - 1, 99, 99]
+
+
+dotted = lambda parts: ".".join(map(str, parts))  # noqa: E731
+# Versions come from the policy floors, so raising a floor needs no edits here.
+NODE_FLOOR, PY_FLOOR = _floor("node"), _floor("python")
+NODE_AT = dotted(NODE_FLOOR)
+NODE_NEWER = dotted(NODE_FLOOR[:2] + [NODE_FLOOR[2] + 1])
+NODE_BELOW = dotted(below(NODE_FLOOR))
+PY_AT = dotted(PY_FLOOR)
+PY_BELOW = dotted(below(PY_FLOOR))
 AMD64, ARM64 = "linux/amd64", "linux/arm64"
 IMAGE_ONE = {"architecture": "amd64", "os": "linux", "config": {}}
 IMAGE_TWO = {AMD64: {"architecture": "amd64", "os": "linux"}, ARM64: {"architecture": "arm64", "os": "linux"}}
@@ -40,26 +63,26 @@ def run(tmp_path, provenance, image=IMAGE_ONE, policy=None):
 
 
 ALLOWED = [
-    "pkg:docker/node@22.23.5-alpine?platform=linux%2Famd64",
-    "pkg:docker/node@22.23.4-slim?platform=linux%2Famd64",
-    "pkg:docker/python@3.12.4-slim?platform=linux%2Famd64",
+    f"pkg:docker/node@{NODE_NEWER}-alpine?platform=linux%2Famd64",
+    f"pkg:docker/node@{NODE_AT}-slim?platform=linux%2Famd64",
+    f"pkg:docker/python@{PY_AT}-slim?platform=linux%2Famd64",
     "pkg:docker/nginx@alpine?platform=linux%2Famd64",
     "pkg:docker/nginxinc/nginx-unprivileged@alpine?platform=linux%2Famd64",
     f"pkg:docker/node?digest={SHA}&platform=linux%2Famd64",  # a digest pin is the pin, as in the pre-check
-    f"pkg:docker/node@22.23.5-alpine?digest={SHA}&platform=linux%2Famd64",
-    "pkg:docker/docker.io/library/node@22.23.5-alpine",
+    f"pkg:docker/node@{NODE_NEWER}-alpine?digest={SHA}&platform=linux%2Famd64",
+    f"pkg:docker/docker.io/library/node@{NODE_NEWER}-alpine",
 ]
 REJECTED = [
     ("pkg:docker/php@8.2-apache?platform=linux%2Famd64", "banned"),
     ("pkg:docker/wordpress@6-php8.2", "banned"),
-    ("pkg:docker/node@22.23.3-alpine?platform=linux%2Famd64", "below the minimum"),
+    (f"pkg:docker/node@{NODE_BELOW}-alpine?platform=linux%2Famd64", "below the minimum"),
     ("pkg:docker/node@22-alpine?platform=linux%2Famd64", "not an allowed tag"),
     ("pkg:docker/node@latest?platform=linux%2Famd64", "not an allowed tag"),
     ("pkg:docker/node?platform=linux%2Famd64", "no tag"),
-    ("pkg:docker/python@3.10.9-slim", "below the minimum"),
+    (f"pkg:docker/python@{PY_BELOW}-slim", "below the minimum"),
     ("pkg:docker/ubuntu@24.04", "not an allowed base image"),
-    ("pkg:docker/quay.io/someone/node@22.23.5-alpine", "not an allowed base image"),
-    ("pkg:docker/ghcr.io/library/node@22.23.5-alpine", "not an allowed base image"),
+    (f"pkg:docker/quay.io/someone/node@{NODE_NEWER}-alpine", "not an allowed base image"),
+    (f"pkg:docker/ghcr.io/library/node@{NODE_NEWER}-alpine", "not an allowed base image"),
     ("pkg:docker/nginx@latest", "not an allowed tag"),
 ]
 
@@ -81,7 +104,7 @@ def test_every_stage_is_checked_not_only_the_last(tmp_path):
 
 
 def test_the_v0_2_materials_shape_is_read_too(tmp_path):
-    ok = {"SLSA": {"materials": [{"uri": "pkg:docker/node@22.23.5-alpine", "digest": {"sha256": "ab" * 32}}]}}
+    ok = {"SLSA": {"materials": [{"uri": f"pkg:docker/node@{NODE_NEWER}-alpine", "digest": {"sha256": "ab" * 32}}]}}
     bad = {"SLSA": {"materials": [{"uri": "pkg:docker/php@8.2-apache", "digest": {"sha256": "ab" * 32}}]}}
     assert run(tmp_path, ok) == 0
     assert run(tmp_path, bad) == 1
@@ -227,3 +250,29 @@ def test_a_multi_platform_map_with_variants_needs_each_variant(tmp_path, capsys)
 def test_equivalent_spellings_of_one_platform_match(tmp_path, image_platform, prov_key):
     image = {image_platform: {}, "linux/s390x": {}}
     assert run(tmp_path, {prov_key: GOOD, "linux/s390x": GOOD}, image) == 0
+
+
+# ---- inputs the gate cannot judge
+
+def test_an_oci_layout_image_input_is_rejected_not_ignored(tmp_path, capsys):
+    # BuildKit records an OCI-layout named context as pkg:oci; ignoring it would let a second,
+    # unchecked image ride along with an allowed docker base.
+    doc = prov("pkg:docker/nginx@alpine", "pkg:oci/php@sha256%3A" + "ab" * 32)
+    assert run(tmp_path, doc) == 1
+    assert "unsupported image input 'pkg:oci/php" in capsys.readouterr().err
+
+
+def test_an_oci_only_provenance_is_rejected(tmp_path):
+    assert run(tmp_path, prov("pkg:oci/php@sha256%3A" + "ab" * 32)) == 1
+
+
+def test_git_and_http_sources_are_not_image_inputs(tmp_path):
+    assert run(tmp_path, prov("pkg:docker/nginx@alpine", "https://github.com/acme/repo.git#abc", "https://example.com/x.tgz")) == 0
+
+
+def test_a_custom_dockerfile_frontend_is_rejected_so_nested_builds_cannot_hide_images(tmp_path, capsys):
+    # A # syntax= frontend (the only way a Dockerfile build runs nested BuildOps) is itself a pulled
+    # image, recorded as a material (captured: pkg:docker/docker/dockerfile@1) and not on the
+    # allowlist, so such a build never passes.
+    assert run(tmp_path, prov("pkg:docker/docker/dockerfile@1", "pkg:docker/nginx@alpine")) == 1
+    assert "docker/dockerfile" in capsys.readouterr().err
