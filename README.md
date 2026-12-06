@@ -250,10 +250,10 @@ classes found so far, one line each:
   tell which version the digest is.
 
 The enforcing gate is the post-build check of the resolved base image
-(`check_resolved_base.py`, below), not this checker. Do not rely on it to keep a banned
+(`scripts/check_resolved_base.py`, below), not this checker. Do not rely on it to keep a banned
 image out.
 
-#### `check_resolved_base.py` (the enforcing post-build gate, MIR-2836)
+#### `scripts/check_resolved_base.py` (the enforcing post-build gate, MIR-2836)
 
 Run after `docker buildx build` (with `pull: true` and provenance on), on an image pushed
 untagged by digest and before it is tagged:
@@ -261,7 +261,7 @@ untagged by digest and before it is tagged:
 ```bash
 docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Provenance}}' > provenance.json
 docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Image}}'      > image.json
-python check_resolved_base.py --provenance provenance.json --image image.json
+python scripts/check_resolved_base.py --provenance provenance.json --image image.json
 ```
 
 It reads the base images BuildKit actually resolved (every `FROM` stage and `--from` image,

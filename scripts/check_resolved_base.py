@@ -2,7 +2,7 @@
 """Post-build base-image gate: check the base images BuildKit actually resolved.
 
 Usage:
-    check_resolved_base.py [--policy FILE] --provenance FILE --image FILE
+    scripts/check_resolved_base.py [--policy FILE] --provenance FILE --image FILE
 
     docker buildx imagetools inspect IMAGE@DIGEST --format '{{json .Provenance}}' > provenance.json
     docker buildx imagetools inspect IMAGE@DIGEST --format '{{json .Image}}'      > image.json
@@ -34,7 +34,8 @@ import sys
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
-import check_dockerfile as cd
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # check_dockerfile.py lives in the repo root
+import check_dockerfile as cd  # noqa: E402
 
 _PURL = "pkg:docker/"
 _PLATFORM_KEY = re.compile(r"[a-z0-9]+/[a-z0-9]+(?:/[a-z0-9]+)?")

@@ -7,6 +7,8 @@ pkg:docker/<name>[@tag][?digest=...&platform=...]). It runs against the real
 policy/base-images.yml, so emptying the policy fails the allowed cases.
 """
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -179,3 +181,16 @@ def test_a_dockerfile_that_reads_clean_but_resolves_off_policy_fails_the_gate(tm
     assert problems == []
     assert run(tmp_path, prov("pkg:docker/php@8.2-apache?platform=linux%2Famd64")) == 1
     assert "php" in capsys.readouterr().err
+
+
+def test_the_script_runs_from_any_directory_the_way_a_workflow_runs_it(tmp_path):
+    # The workflow runs it from a release clone with the app checkout as the working directory.
+    script = ROOT / "scripts" / "check_resolved_base.py"
+    for doc, expected in ((prov("pkg:docker/nginx@alpine"), 0), (prov("pkg:docker/php@8.2-apache"), 1)):
+        (tmp_path / "p.json").write_text(json.dumps(doc))
+        (tmp_path / "i.json").write_text(json.dumps(IMAGE_ONE))
+        done = subprocess.run(
+            [sys.executable, str(script), "--provenance", "p.json", "--image", "i.json"],
+            cwd=tmp_path, capture_output=True, text=True,
+        )
+        assert done.returncode == expected, done.stderr
