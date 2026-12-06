@@ -312,3 +312,35 @@ def test_dotted_variants_and_os_versions_are_valid_platform_keys(tmp_path, key):
     image = {key: {}, "linux/amd64": {}}
     assert run(tmp_path, {key: GOOD, AMD64: GOOD}, image) == 0
     assert run(tmp_path, {AMD64: GOOD}, image) == 1
+
+
+# ---- only the documented dependency paths count
+
+ALLOWED_ITEM = {"uri": "pkg:docker/nginx@alpine", "digest": {"sha256": "ab" * 32}}
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {"SLSA": {"buildDefinition": {"resolvedDependencies": []}, "runDetails": {"metadata": {"materials": [ALLOWED_ITEM]}}}},
+        {"SLSA": {"buildDefinition": {"resolvedDependencies": []}, "materials": []}, "other": {"materials": [ALLOWED_ITEM]}},
+        {"SLSA": {"buildDefinition": {"externalParameters": {"materials": [ALLOWED_ITEM]}}}},
+        {"SLSA": {"buildDefinition": {"internalParameters": {"resolvedDependencies": [ALLOWED_ITEM]}}}},
+        {"materials": [ALLOWED_ITEM]},  # not under SLSA / predicate
+        {"SLSA": {"invocation": {"parameters": {"materials": [ALLOWED_ITEM]}}}},
+    ],
+    ids=["metadata-materials", "sibling-key", "external-parameters", "internal-parameters", "top-level", "invocation"],
+)
+def test_allowed_images_in_unrelated_metadata_do_not_stand_in_for_provenance(tmp_path, capsys, doc):
+    assert run(tmp_path, doc) == 1
+    assert capsys.readouterr().err
+
+
+def test_empty_resolved_dependencies_with_images_elsewhere_still_fails_per_platform(tmp_path):
+    masked = {"SLSA": {"buildDefinition": {"resolvedDependencies": []}, "runDetails": {"metadata": {"materials": [ALLOWED_ITEM]}}}}
+    assert run(tmp_path, {AMD64: GOOD, ARM64: masked}, IMAGE_TWO) == 1
+
+
+def test_a_raw_in_toto_statement_predicate_is_read(tmp_path):
+    statement = {"predicate": {"buildDefinition": {"resolvedDependencies": [ALLOWED_ITEM]}}}
+    assert run(tmp_path, statement) == 0

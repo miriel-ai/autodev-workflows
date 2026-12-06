@@ -43,32 +43,42 @@ _PURL = "pkg:docker/"
 _PLATFORM_KEY = re.compile(r"[A-Za-z0-9][^/\s]*/[A-Za-z0-9][^/\s]*(?:/[A-Za-z0-9][^/\s]*)?")
 
 
+def _predicate(doc: object) -> dict | None:
+    """The SLSA predicate of one platform's provenance: imagetools wraps it as {"SLSA": predicate};
+    a raw in-toto statement carries it under "predicate"."""
+    if isinstance(doc, dict):
+        for key in ("SLSA", "predicate"):
+            if isinstance(doc.get(key), dict):
+                return doc[key]
+    return None
+
+
 def docker_materials(doc: object) -> tuple[bool, list[str], list[str]]:
-    """Walk any provenance shape. Returns (a materials list was found, docker image purls,
-    other package-URL materials). A pkg: material that is not a docker image (pkg:oci, for an
-    OCI-layout named context) is an image input this gate cannot judge, so it is reported."""
-    found = False
+    """Read the dependency lists at the documented SLSA paths only: v1
+    buildDefinition.resolvedDependencies and v0.2 materials. Anything else in the document
+    (metadata, parameters) is not a resolved dependency and must not stand in for one.
+
+    Returns (a dependency list was found, docker image purls, other package-URL materials). A pkg:
+    material that is not a docker image (pkg:oci, for an OCI-layout named context) is an image
+    input this gate cannot judge, so it is reported.
+    """
+    predicate = _predicate(doc)
+    lists: list[object] = []
+    if predicate is not None:
+        lists.append(predicate.get("materials"))
+        definition = predicate.get("buildDefinition")
+        if isinstance(definition, dict):
+            lists.append(definition.get("resolvedDependencies"))
+    found = any(isinstance(lst, list) for lst in lists)
     purls: list[str] = []
     unsupported: list[str] = []
-
-    def walk(node: object) -> None:
-        nonlocal found
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key in ("materials", "resolvedDependencies") and isinstance(value, list):
-                    found = True
-                    for item in value:
-                        uri = item.get("uri") if isinstance(item, dict) else None
-                        if isinstance(uri, str) and uri.startswith(_PURL):
-                            purls.append(uri)
-                        elif isinstance(uri, str) and uri.startswith("pkg:"):
-                            unsupported.append(uri)
-                walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(doc)
+    for lst in lists:
+        for item in lst if isinstance(lst, list) else []:
+            uri = item.get("uri") if isinstance(item, dict) else None
+            if isinstance(uri, str) and uri.startswith(_PURL):
+                purls.append(uri)
+            elif isinstance(uri, str) and uri.startswith("pkg:"):
+                unsupported.append(uri)
     return found, purls, unsupported
 
 
