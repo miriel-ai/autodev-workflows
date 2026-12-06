@@ -38,7 +38,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # check_dockerf
 import check_dockerfile as cd  # noqa: E402
 
 _PURL = "pkg:docker/"
-_PLATFORM_KEY = re.compile(r"[a-z0-9]+/[a-z0-9]+(?:/[a-z0-9]+)?")
+# buildx prints os/arch[/variant] as it formats them: variants and os versions may carry dots, e.g.
+# linux/arm64/v8.2 or windows(10.0.17763.1)/amd64. Keys are only compared exactly, never parsed.
+_PLATFORM_KEY = re.compile(r"[A-Za-z0-9][^/\s]*/[A-Za-z0-9][^/\s]*(?:/[A-Za-z0-9][^/\s]*)?")
 
 
 def docker_materials(doc: object) -> tuple[bool, list[str], list[str]]:

@@ -305,3 +305,10 @@ def test_a_custom_dockerfile_frontend_is_rejected_so_nested_builds_cannot_hide_i
     # allowlist, so such a build never passes.
     assert run(tmp_path, prov("pkg:docker/docker/dockerfile@1", "pkg:docker/nginx@alpine")) == 1
     assert "docker/dockerfile" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("key", ["linux/arm64/v8.2", "windows(10.0.17763.1)/amd64", "linux/arm/v7"])
+def test_dotted_variants_and_os_versions_are_valid_platform_keys(tmp_path, key):
+    image = {key: {}, "linux/amd64": {}}
+    assert run(tmp_path, {key: GOOD, AMD64: GOOD}, image) == 0
+    assert run(tmp_path, {AMD64: GOOD}, image) == 1
