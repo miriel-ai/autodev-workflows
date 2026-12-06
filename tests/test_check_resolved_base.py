@@ -219,37 +219,66 @@ def test_the_script_runs_from_any_directory_the_way_a_workflow_runs_it(tmp_path)
         assert done.returncode == expected, done.stderr
 
 
-# ---- platform spelling: variants, and the same platform written two ways
+# ---- platform keys are compared exactly: no aliases, no defaulted variants
 
 ARM_V7 = {"architecture": "arm", "os": "linux", "variant": "v7"}
 
 
-@pytest.mark.parametrize("key", ["linux/arm/v7", "linux/arm"], ids=["explicit-variant", "default-variant"])
-def test_a_single_arm_v7_image_matches_its_provenance_key(tmp_path, key):
+@pytest.mark.parametrize("key", ["linux/arm/v7", "linux/arm", "linux/anything"], ids=["variant-key", "short-key", "other-key"])
+def test_a_single_platform_image_needs_exactly_one_passing_provenance(tmp_path, key):
+    # One platform: the key is not compared (buildx may print linux/arm64 for an image config
+    # that says variant v8), but there must be exactly one provenance and it must pass.
     assert run(tmp_path, {key: GOOD}, ARM_V7) == 0
-    assert run(tmp_path, GOOD, ARM_V7) == 0  # unkeyed provenance for a single-platform image
+    assert run(tmp_path, GOOD, ARM_V7) == 0  # unkeyed
 
 
-def test_arm_v7_provenance_does_not_cover_a_different_variant(tmp_path, capsys):
-    assert run(tmp_path, {"linux/arm/v6": GOOD}, ARM_V7) == 1
-    assert "linux/arm/v7: the image has this platform but no provenance for it" in capsys.readouterr().err
+def test_a_single_platform_image_rejects_a_second_platform_in_the_provenance(tmp_path):
+    assert run(tmp_path, {AMD64: GOOD, ARM64: GOOD}, IMAGE_ONE) == 1
+    assert run(tmp_path, {AMD64: GOOD, ARM64: BAD}, IMAGE_ONE) == 1
 
 
-def test_a_multi_platform_map_with_variants_needs_each_variant(tmp_path, capsys):
-    image = {"linux/amd64": {}, "linux/arm/v6": {}, "linux/arm/v7": {}}
-    assert run(tmp_path, {"linux/amd64": GOOD, "linux/arm/v6": GOOD, "linux/arm/v7": GOOD}, image) == 0
-    # v6 and v7 are different platforms: one cannot stand in for the other
-    assert run(tmp_path, {"linux/amd64": GOOD, "linux/arm/v7": GOOD, "linux/arm64": GOOD}, image) == 1
-    assert "linux/arm/v6" in capsys.readouterr().err
+def test_arm_variants_are_distinct_platforms(tmp_path, capsys):
+    image = {"linux/arm/v6": {}, "linux/arm/v7": {}}
+    assert run(tmp_path, {"linux/arm/v6": GOOD, "linux/arm/v7": GOOD}, image) == 0
+    assert run(tmp_path, {"linux/arm/v7": GOOD, "linux/arm64": GOOD}, image) == 1
+    assert "linux/arm/v6: the image has this platform but no provenance for it" in capsys.readouterr().err
+
+
+def test_linux_arm_v8_is_not_arm64(tmp_path, capsys):
+    # 32-bit ARMv8 and AArch64 are different images; one provenance cannot cover both.
+    image = {"linux/arm/v8": {}, ARM64: {}}
+    assert run(tmp_path, {ARM64: GOOD}, image) == 1
+    assert "linux/arm/v8: the image has this platform but no provenance for it" in capsys.readouterr().err
+    assert run(tmp_path, {ARM64: GOOD, "linux/arm/v8": GOOD}, image) == 0
+
+
+def test_provenance_for_a_platform_the_image_does_not_have_fails(tmp_path, capsys):
+    assert run(tmp_path, {AMD64: GOOD, ARM64: GOOD, "linux/s390x": GOOD}, IMAGE_TWO) == 1
+    assert "linux/s390x: provenance for a platform the image does not have" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("image", [IMAGE_ONE, IMAGE_TWO], ids=["single", "multi"])
+def test_a_mixed_platform_map_is_refused_not_read_as_unkeyed(tmp_path, capsys, image):
+    # {"linux/arm64": <good>, "metadata": {}} must not be read as one document covering amd64.
+    assert run(tmp_path, {ARM64: GOOD, "metadata": {}}, image) == 1
+    assert "mixes platform keys with other keys" in capsys.readouterr().err
+    assert run(tmp_path, {ARM64: GOOD, AMD64: GOOD, "metadata": {}}, image) == 1
 
 
 @pytest.mark.parametrize(
-    "image_platform,prov_key",
-    [("linux/arm64/v8", "linux/arm64"), ("linux/arm64", "linux/arm64/v8"), ("linux/amd64/v1", "linux/amd64")],
+    "image",
+    [
+        {"os": "", "architecture": ""},
+        {"os": "linux", "architecture": ""},
+        {"os": "", "architecture": "amd64"},
+        {"os": " ", "architecture": "amd64"},
+        {"os": 1, "architecture": "amd64"},
+    ],
+    ids=["both-empty", "empty-arch", "empty-os", "blank-os", "non-string"],
 )
-def test_equivalent_spellings_of_one_platform_match(tmp_path, image_platform, prov_key):
-    image = {image_platform: {}, "linux/s390x": {}}
-    assert run(tmp_path, {prov_key: GOOD, "linux/s390x": GOOD}, image) == 0
+def test_an_image_config_with_empty_platform_fields_fails_closed(tmp_path, capsys, image):
+    assert run(tmp_path, GOOD, image) == 1
+    assert "names no platform" in capsys.readouterr().err
 
 
 # ---- inputs the gate cannot judge

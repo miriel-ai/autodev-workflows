@@ -269,7 +269,10 @@ It reads the base images BuildKit actually resolved (every `FROM` stage and `--f
 from the provenance) and judges each with the same `Policy` as the pre-check, so the
 build-arg and parser tricks the pre-check cannot see are caught. Every platform of the image
 needs its own provenance that passes; missing provenance, provenance with no docker image,
-and an unreadable platform list all fail closed.
+and an unreadable platform list all fail closed. Platform keys are compared exactly as buildx
+prints them (no aliasing: `linux/arm/v8` and `linux/arm64` are different platforms); a
+single-platform image needs exactly one provenance. Image inputs other than docker registry
+images (`pkg:oci`) fail the build, since the gate cannot judge them.
 
 **Run it from a clone of this repo at a release tag, never from the checkout it judges**
 (whoever controls the build controls the checkout). The apps-repo workflow in
