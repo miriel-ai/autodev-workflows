@@ -99,6 +99,7 @@ REJECTED = {
     "copy-from": (f"FROM {NODE}\nCOPY --from=php:8.2-apache /usr/local/bin/php /php\n", 2, ["php:8.2-apache"]),
     "add-from": (f"FROM {NODE}\nADD --from=php:8.2-apache /usr/local/bin/php /php\n", 2, ["php:8.2-apache"]),
     "run-mount": (f"FROM {NODE}\nRUN --mount=type=bind,from=php:8.2-apache,target=/x true\n", 2, ["php:8.2-apache"]),
+    "run-mount-numeric-from-is-an-image": (f"FROM {NODE}\nRUN --mount=type=bind,from=0,target=/x true\n", 2, ["'0' is not an allowed base image"]),
     "split-flag": (f"FROM {NODE}\nCOPY --fro\\\nm=php:8.2-apache /a /b\n", 2, ["php:8.2-apache"]),
     "unknown-stage-name-is-an-image": (f"FROM {NODE}\nCOPY --from=build /a /b\n", 2, ["'build' is not an allowed base image"]),
     "arg-literal-default-php": ("ARG BASE=php:8.2-apache\nFROM ${BASE}\n", 2, ["php:8.2-apache", "banned"]),

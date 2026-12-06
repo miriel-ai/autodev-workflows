@@ -227,6 +227,30 @@ allowlist. Stage references (including forward ones in `--from`) and `scratch` a
 fine. The check sees ARG defaults only, so the build must not override a
 base-image ARG with `--build-arg`.
 
+#### Known limits (advisory)
+
+This checker is an advisory pre-check, not a security boundary. A Dockerfile parser
+cannot match BuildKit exactly, and review rounds 1 to 6 kept finding bypasses. The
+classes found so far, one line each:
+
+- Parser fidelity against BuildKit: line continuations, heredocs, quoting and
+  backslash escapes in flags, Unicode whitespace and line separators. The fail-closed
+  grammar above turns most of these into false rejects, but it is a denylist of shapes
+  and cannot be proven complete.
+- Untrusted `# syntax=` frontends: BuildKit runs the named image instead of its own
+  parser, so any frontend can ignore every `FROM` checked here. All directives are now
+  rejected, but only by this checker.
+- Sequential `ARG` expansion: multi-operand `ARG` lines, defaults that reference earlier
+  ARGs, builder-set platform ARGs and overrides all change what a `FROM` resolves to.
+  Only plain literal defaults are accepted now.
+- Mount and `--from` indices: a bare number is a stage index for `COPY`/`ADD --from` but
+  an image reference for `RUN --mount=from=`.
+- Digests: a digest-pinned reference is accepted as its own pin, and the checker cannot
+  tell which version the digest is.
+
+The enforcing gate is the post-build check of the resolved base image (MIR-2836), not this
+checker. Do not rely on it to keep a banned image out.
+
 To bump the policy: edit `policy/base-images.yml` (raise a floor, widen a
 `tag_pattern`, add an image), increment `version`, and run `pytest`. The tests derive their
 node and python versions from the policy floors, so a floor bump needs no test

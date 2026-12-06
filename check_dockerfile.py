@@ -357,8 +357,8 @@ def check_text(text: str, policy: Policy) -> tuple[list[tuple[int, str, str]], i
             for ref in _flag_refs(instr, rest, line):
                 if "$" in ref:
                     raise DockerfileError(line, f"flag operand '{ref}' must be a literal stage name or image")
-                if ref.lower() in all_stages or (ref.isdigit() and int(ref) < len(froms)):
-                    continue  # a stage of this file, forward references included
+                if ref.lower() in all_stages or (instr != "RUN" and ref.isdigit() and int(ref) < len(froms)):
+                    continue  # a stage of this file, forward references included; an index only for COPY/ADD
                 judge(line, ref, ref)
     return problems, len(froms)
 
