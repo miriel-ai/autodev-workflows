@@ -1,0 +1,83 @@
+# Reusable workflow: report Dockerfiles whose base image is not on the allowlist
+# (policy/base-images.yml in this repo). ADVISORY: the job runs with
+# continue-on-error, so a rejection shows up as an annotation and a failed step but
+# does not fail the calling workflow. A Dockerfile parser cannot match BuildKit
+# exactly, so this check is not the enforcing gate; that is the post-build check of
+# the resolved base image (MIR-2836).
+#
+# Public, cross-org-callable. Reference it from a calling repo's own CI as:
+#   uses: miriel-ai/autodev-workflows/.github/workflows/check-dockerfile.yml@v1
+#
+# It checks out the calling repo, fetches check_dockerfile.py and the policy
+# from this repo at `workflows_ref` (a reusable workflow does not get its own
+# repo's files on the runner), and runs the script over the `paths` globs. A
+# glob that matches nothing, an unreadable Dockerfile and an unparseable FROM
+# fail the step, the same as a rejected image.
+name: Check Dockerfile base images (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      paths:
+        description: |
+          Dockerfile paths or globs, relative to the repo root, separated by
+          whitespace or newlines (`**` is supported; paths containing spaces are
+          not). Every pattern must match at least one file. Example:
+            'apps/*/Dockerfile'
+        required: false
+        type: string
+        default: "**/Dockerfile"
+      workflows_ref:
+        description: |
+          Tag or branch of miriel-ai/autodev-workflows to take the script and
+          policy from. Keep it equal to the ref in the `uses:` line (pin a
+          `v1.x.y` tag in both places for an immutable reference).
+        required: false
+        type: string
+        default: "v1"
+
+jobs:
+  check:
+    name: Check Dockerfile base images (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true  # advisory; see the header
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the calling repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch the checker and policy
+        shell: bash
+        env:
+          WORKFLOWS_REF: ${{ inputs.workflows_ref }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$WORKFLOWS_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo "::error::workflows_ref '$WORKFLOWS_REF' is not a valid tag or branch name"
+            exit 1
+          fi
+          git clone --quiet --depth 1 --branch "$WORKFLOWS_REF" \
+            https://github.com/miriel-ai/autodev-workflows.git "$RUNNER_TEMP/autodev-workflows"
+          python -m pip install --quiet "pyyaml>=6"
+
+      - name: Check Dockerfiles
+        shell: bash
+        env:
+          PATHS: ${{ inputs.paths }}
+        run: |
+          set -euo pipefail
+          set -f  # the script expands the globs, not the shell
+          read -r -a patterns <<< "$(printf '%s ' $PATHS)"
+          if [ "${#patterns[@]}" -eq 0 ]; then
+            echo "::error::the paths input is empty"
+            exit 1
+          fi
+          python "$RUNNER_TEMP/autodev-workflows/check_dockerfile.py" "${patterns[@]}"
