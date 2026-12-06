@@ -10,12 +10,15 @@ is a false reject ("simplify your Dockerfile"), never a bypass:
 
   * parser directives (# syntax=, # escape=, any # name=value before the first instruction)
   * heredocs (any << in RUN, COPY or ADD), ONBUILD, unknown instructions
-  * lines containing control characters or non-LF line breaks, or ending in a doubled backslash
+  * any non-ASCII character, any control character other than tab and LF (CR only as part of
+    CRLF), and lines ending in a doubled backslash or in a backslash followed by blanks
+  * any flag word on FROM/COPY/ADD/RUN that is not exactly --lowercase-name=value, with no
+    whitespace, quote or backslash in the value (so COPY --link is a false reject)
   * FROM other than: FROM [--platform=<literal>] IMAGE [AS name], where IMAGE is one
     unquoted [registry/]name[:tag][@digest]; it may use $NAME or the braced form only for
     an ARG declared before the first FROM with a plain literal default
   * COPY/ADD --from= and RUN --mount=...from= operands that are not a literal stage name,
-    stage index or image, and any quoted flag word
+    stage index or image
 
 Every image that survives parsing (FROM and --from operands) must be on the allowlist.
 Exit status: 0 all clear, 1 a Dockerfile was rejected or could not be read, 2 usage or
@@ -45,7 +48,11 @@ _FROM_WORD_RE = re.compile(r"[A-Za-z0-9._/:@$\{\}-]+")  # an unquoted image oper
 _VAR_RE = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})")
 _DIRECTIVE_RE = re.compile(r"\s*#\s*[A-Za-z][A-Za-z0-9_-]*\s*=")
 _PLATFORM_RE = re.compile(r"--platform=[A-Za-z0-9._/-]+", re.IGNORECASE)
-_CONTROL_RE = re.compile(r"\r(?!\n)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]")
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
+_CONTROL_RE = re.compile(r"\r(?!\n)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_FLAG_RE = re.compile(r"--[a-z][a-z-]*=[^\s\\'\"]+")
+_WORDS_RE = re.compile(r"[^ \t]+")
+_BLANKS = " \t"  # the only whitespace this check trims or splits on
 _INSTRUCTIONS = frozenset(
     "FROM ARG RUN CMD LABEL MAINTAINER EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR "
     "STOPSIGNAL HEALTHCHECK SHELL".split()
@@ -194,14 +201,15 @@ def _split_image(ref: str) -> tuple[str, str | None, bool]:
 
 def _logical_lines(text: str) -> list[tuple[int, str]]:
     """Return (first line number, instruction text) with continuations joined."""
-    bad = _CONTROL_RE.search(text)
-    if bad:
-        raise DockerfileError(text.count("\n", 0, bad.start()) + 1, f"unsupported control or line-separator character U+{ord(bad.group()):04X}")
+    for regex, why in ((_NON_ASCII_RE, "Dockerfile must be ASCII"), (_CONTROL_RE, "unsupported control character")):
+        bad = regex.search(text)
+        if bad:
+            raise DockerfileError(text.count("\n", 0, bad.start()) + 1, f"{why} (U+{ord(bad.group()):04X})")
     lines = [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n")]
     out: list[tuple[int, str]] = []
     i = 0
     while i < len(lines):
-        stripped = lines[i].strip()
+        stripped = lines[i].strip(_BLANKS)
         if not stripped:
             i += 1
             continue
@@ -213,24 +221,27 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
         start = i + 1
         parts: list[str] = []
         while i < len(lines):
-            piece = lines[i].rstrip()
+            raw = lines[i]
+            body = raw.rstrip(_BLANKS)
             i += 1
-            if parts and (not piece.strip() or piece.lstrip().startswith("#")):
+            if parts and (not body.strip(_BLANKS) or body.lstrip(_BLANKS).startswith("#")):
                 continue  # blank or comment line inside a continuation
-            if piece.endswith("\\\\"):
+            if body.endswith("\\\\"):
                 raise DockerfileError(i, "line ends in a doubled backslash; Docker and the shell read it differently, so it is not checked")
-            if piece.endswith("\\"):
-                parts.append(piece[:-1])  # an escaped newline joins the pieces with nothing in between
+            if raw.endswith("\\"):
+                parts.append(raw[:-1])  # an escaped newline joins the pieces with nothing in between
                 continue
-            parts.append(piece)
+            if body.endswith("\\"):
+                raise DockerfileError(i, "a backslash followed by spaces or tabs at the end of a line is not supported; end the line with the backslash")
+            parts.append(body)
             break
-        out.append((start, "".join(parts).strip()))
+        out.append((start, "".join(parts).strip(_BLANKS)))
     return out
 
 
 def _parse_from(rest: str, line: int) -> tuple[str, str]:
     """Return (image operand, stage alias or '') of FROM [--platform=literal] IMAGE [AS name]."""
-    tokens = rest.split()
+    tokens = _WORDS_RE.findall(rest)
     if tokens and tokens[0].startswith("--"):
         if not _PLATFORM_RE.fullmatch(tokens.pop(0)):
             raise DockerfileError(line, "FROM supports only a literal --platform=<os/arch> flag")
@@ -247,7 +258,7 @@ def _parse_from(rest: str, line: int) -> tuple[str, str]:
 
 def _record_arg(rest: str, args: dict[str, str | None], line: int) -> None:
     """Record a global ARG: its name, and its default when that is a plain literal."""
-    tokens = rest.split()
+    tokens = _WORDS_RE.findall(rest)
     if not tokens:
         raise DockerfileError(line, "ARG has no name")
     for token in tokens:
@@ -277,21 +288,17 @@ def _expand(ref: str, args: dict[str, str | None], line: int) -> str:
 def _flag_refs(instr: str, rest: str, line: int) -> list[str]:
     """Image or stage operands of COPY/ADD --from= and RUN --mount=...from=, read from the raw text."""
     refs: list[str] = []
-    for word in rest.split():
-        if not word.replace('"', "").replace("'", "").startswith("--"):
+    for word in _WORDS_RE.findall(rest):
+        # A word that would be a flag once Docker removes quotes and backslashes must be a plain flag.
+        if not re.sub(r"[\\'\"]", "", word).startswith("--"):
             break
-        if "\"" in word or "'" in word:
-            raise DockerfileError(line, f"quoted flag '{word}' is not supported; write the flag unquoted")
-        if word == "--":
-            break
-        key, eq, value = word.partition("=")
-        key = key.lower()
+        if not _FLAG_RE.fullmatch(word):
+            raise DockerfileError(line, f"flag '{word}' is not in the supported form --name=value (lowercase name; value without spaces, quotes or backslashes)")
+        key, _, value = word.partition("=")
         if instr in ("COPY", "ADD") and key == "--from":
-            if not eq:
-                raise DockerfileError(line, "write --from=<stage or image> with an equals sign")
             refs.append(value)
         elif instr == "RUN" and key == "--mount":
-            refs.extend(v for k, _, v in (f.partition("=") for f in value.split(",")) if k.strip().lower() == "from")
+            refs.extend(v for k, _, v in (f.partition("=") for f in value.split(",")) if k.lower() == "from")
     return refs
 
 
@@ -302,12 +309,15 @@ def check_text(text: str, policy: Policy) -> tuple[list[tuple[int, str, str]], i
     """
     instructions = []
     for line, instruction in _logical_lines(text):
-        parts = instruction.split(None, 1)
-        instr, rest = parts[0].upper(), (parts[1] if len(parts) > 1 else "")
+        head = re.fullmatch(r"([^ \t]+)(?:[ \t]+(.*))?", instruction)
+        if not head:
+            raise DockerfileError(line, "empty instruction")
+        word, rest = head.group(1), head.group(2) or ""
+        instr = word.upper()
         if instr == "ONBUILD":
             raise DockerfileError(line, "ONBUILD is not supported")
         if instr not in _INSTRUCTIONS:
-            raise DockerfileError(line, f"unsupported or unknown instruction '{parts[0]}'")
+            raise DockerfileError(line, f"unsupported or unknown instruction '{word}'")
         if instr in ("RUN", "COPY", "ADD") and "<<" in rest:
             raise DockerfileError(line, f"{instr} contains '<<': heredocs (and other << forms) are not supported")
         instructions.append((line, instr, rest))
@@ -368,9 +378,9 @@ def _report(path: str, line: int, message: str) -> None:
 def check_file(path: str, policy: Policy) -> bool:
     """Check one Dockerfile, reporting to stderr. True when it is clean."""
     try:
-        with open(path, encoding="utf-8-sig", newline="") as fh:
-            text = fh.read()
-    except (OSError, UnicodeDecodeError) as exc:
+        with open(path, "rb") as fh:
+            text = fh.read().decode("latin-1")  # one char per byte, so any byte >= 0x80 is rejected as non-ASCII
+    except OSError as exc:
         _report(path, 1, f"cannot read Dockerfile: {exc}")
         return False
     try:

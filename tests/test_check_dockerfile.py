@@ -31,9 +31,17 @@ NODE_FLOOR, PY_FLOOR = _floor("node"), _floor("python")
 dotted = lambda parts: ".".join(map(str, parts))  # noqa: E731
 NODE = f"node:{dotted(NODE_FLOOR)}-alpine"  # exactly at the floor
 NODE_NEWER = f"node:{NODE_FLOOR[0] + 2}.1.0-slim"
-# one patch below the floor (or the last release of the previous major when the patch is 0)
-BELOW = NODE_FLOOR[:2] + [NODE_FLOOR[2] - 1] if NODE_FLOOR[2] else [NODE_FLOOR[0] - 1, 99, 99]
-NODE_BELOW = f"node:{dotted(BELOW)}-alpine"
+
+
+def below(floor):
+    """The version just under a floor: one patch down, else one minor down, else the previous major."""
+    major, minor, patch = floor
+    if patch:
+        return [major, minor, patch - 1]
+    return [major, minor - 1, 99] if minor else [major - 1, 99, 99]
+
+
+NODE_BELOW = f"node:{dotted(below(NODE_FLOOR))}-alpine"
 PYTHON = f"python:{dotted(PY_FLOOR)}-slim"
 
 MULTISTAGE = f"""\
@@ -62,6 +70,8 @@ ALLOWED = {
     "node-docker-io": f"FROM docker.io/library/{NODE_NEWER}\n",
     "python-slim": f"FROM {PYTHON}\nRUN pip install flask\n",
     "python-slim-bookworm": f"FROM python:{PY_FLOOR[0]}.{PY_FLOOR[1] + 1}.1-slim-bookworm\n",
+    "tab-separated": f"FROM\t{NODE}\nRUN\techo hi\n",
+    "flags-with-plain-values": f"FROM {NODE}\nCOPY --chown=app:app --chmod=755 . /app\n",
     "nginx-alpine": "FROM nginx:alpine\nCOPY dist /usr/share/nginx/html\n",
     "nginx-unprivileged": "FROM nginxinc/nginx-unprivileged:1.27-alpine\n",
     "digest-is-the-pin": f"FROM node@{SHA}\nFROM node:22-alpine@{SHA}\n",
@@ -69,7 +79,6 @@ ALLOWED = {
     "arg-from": f"ARG NODE_VERSION={dotted(NODE_FLOOR)}\nARG VARIANT=alpine\nFROM node:${{NODE_VERSION}}-$VARIANT AS build\nFROM {PYTHON}\n",
     "forward-stage-ref": f"FROM {NODE} AS app\nCOPY --from=builder /x /x\nFROM {NODE} AS builder\n",
     "crlf": f"FROM {NODE}\r\nRUN echo hi\r\n".encode(),
-    "utf8-bom": f"\ufeffFROM {NODE}\n".encode(),
     "comment-with-equals-after-the-first-instruction": f"FROM {NODE}\n# note=value\nRUN true\n",
     "quoted-words-after-the-flags": f"FROM {NODE}\nRUN A='hello world' /bin/true\nRUN './build script.sh'\nCOPY \"my file\" /x\n",
 }
@@ -101,7 +110,7 @@ REJECTED = {
 UNPARSEABLE = {
     "garbage": (b"this is not a dockerfile\n", "unsupported or unknown instruction"),
     "empty": (b"", "no FROM instruction"),
-    "binary": (b"FROM node\n\xff\xfe\x00bad\n", "cannot read Dockerfile"),
+    "binary": (b"FROM node\n\xff\xfe\x00bad\n", "must be ASCII"),
     "instruction-before-from": (f"RUN echo hi\nFROM {NODE}\n".encode(), "before the first FROM"),
     "onbuild": (f"FROM {NODE}\nONBUILD COPY --from=php:8.2-apache /a /b\n".encode(), "ONBUILD"),
     # parser directives
@@ -137,18 +146,31 @@ UNPARSEABLE = {
     "arg-declared-twice": (b"ARG V=1\nARG V=2\nFROM node:$V\n", "declared twice"),
     "arg-unparseable-operand": (b'ARG A="x y"\nFROM node:22.23.4-alpine\n', "cannot parse ARG"),
     # flags: raw text only, no decoding
-    "quoted-copy-flag-name": (f'FROM {NODE}\nCOPY --fr"om"=php:8.2-apache /a /b\n'.encode(), "quoted flag"),
-    "quoted-mount-flag-name": (f'FROM {NODE}\nRUN --mo"unt"=type=bind,from=php:8.2-apache,target=/x true\n'.encode(), "quoted flag"),
-    "fully-quoted-flag": (f'FROM {NODE}\nCOPY "--from=php:8.2-apache" /a /b\n'.encode(), "quoted flag"),
-    "quoted-mount-field": (f'FROM {NODE}\nRUN --mount=type=bind,"from=php:8.2-apache",target=/x true\n'.encode(), "quoted flag"),
-    "unterminated-flag-quote": (f'FROM {NODE}\nCOPY "--from=php:8.2-apache /a /b\n'.encode(), "quoted flag"),
-    "from-flag-without-equals": (f"FROM {NODE}\nCOPY --from php:8.2-apache /a /b\n".encode(), "equals sign"),
+    "quoted-copy-flag-name": (f'FROM {NODE}\nCOPY --fr"om"=php:8.2-apache /a /b\n'.encode(), "supported form"),
+    "quoted-mount-flag-name": (f'FROM {NODE}\nRUN --mo"unt"=type=bind,from=php:8.2-apache,target=/x true\n'.encode(), "supported form"),
+    "fully-quoted-flag": (f'FROM {NODE}\nCOPY "--from=php:8.2-apache" /a /b\n'.encode(), "supported form"),
+    "quoted-mount-field": (f'FROM {NODE}\nRUN --mount=type=bind,"from=php:8.2-apache",target=/x true\n'.encode(), "supported form"),
+    "unterminated-flag-quote": (f'FROM {NODE}\nCOPY "--from=php:8.2-apache /a /b\n'.encode(), "supported form"),
+    "from-flag-without-equals": (f"FROM {NODE}\nCOPY --from php:8.2-apache /a /b\n".encode(), "supported form"),
     "from-flag-variable": (f"FROM {NODE}\nCOPY --from=$IMG /a /b\n".encode(), "literal stage name or image"),
     # line splitting
     "escaped-escape": (f"FROM {NODE}\nRUN echo hi \\\\\nFROM php:8.2-apache\n".encode(), "doubled backslash"),
-    "vertical-tab-line-split": (b"# comment\x0bFROM node:22.23.4-alpine AS php\nFROM php\n", "control or line-separator"),
-    "bare-cr-line-split": (b"FROM node:22.23.4-alpine\rFROM php:8.2-apache\n", "control or line-separator"),
-    "unicode-line-separator": ("# c\u2028FROM node:22.23.4-alpine AS php\nFROM php\n".encode(), "control or line-separator"),
+    "vertical-tab-line-split": (b"# comment\x0bFROM node:22.23.4-alpine AS php\nFROM php\n", "control character"),
+    "bare-cr-line-split": (b"FROM node:22.23.4-alpine\rFROM php:8.2-apache\n", "control character"),
+    "unicode-line-separator": ("# c\u2028FROM node:22.23.4-alpine AS php\nFROM php\n".encode(), "must be ASCII"),
+    "utf8-bom": (f"\ufeffFROM {NODE}\n".encode(), "must be ASCII"),
+    "non-ascii-in-comment": (f"FROM {NODE}\n# caf\u00e9\n".encode(), "must be ASCII"),
+    "non-ascii-in-run": (f"FROM {NODE}\nRUN echo\u00a0hi\n".encode(), "must be ASCII"),
+    "backslash-nbsp-continuation": (f"FROM nginx:alpine\nRUN echo hi \\\u00a0\nFROM php:8.2-apache\n".encode(), "must be ASCII"),
+    "backslash-then-blanks-at-line-end": (f"FROM {NODE}\nRUN echo hi \\ \nFROM php:8.2-apache\n".encode(), "followed by spaces or tabs"),
+    # flags: every leading --word must be exactly --lowercase-name=plain-value
+    "escaped-copy-flag-name": (f"FROM {NODE}\nCOPY --fr\\om=php:8.2-apache /a /b\n".encode(), "supported form"),
+    "escaped-mount-flag-name": (f"FROM {NODE}\nRUN --mo\\unt=type=bind,from=php:8.2-apache,target=/x true\n".encode(), "supported form"),
+    "escaped-mount-field-name": (f"FROM {NODE}\nRUN --mount=type=bind,fr\\om=php:8.2-apache,target=/x true\n".encode(), "supported form"),
+    "escaped-leading-dash": (f"FROM {NODE}\nCOPY \\--from=php:8.2-apache /a /b\n".encode(), "supported form"),
+    "quote-in-flag-value": (f'FROM {NODE}\nCOPY --chown="a:b" . /x\n'.encode(), "supported form"),
+    "uppercase-flag-name": (f"FROM {NODE}\nCOPY --FROM=php:8.2-apache /a /b\n".encode(), "supported form"),
+    "flag-without-value": (f"FROM {NODE}\nCOPY --link . /x\n".encode(), "supported form"),
 }
 
 
@@ -265,9 +287,8 @@ def test_real_policy_shape():
     policy = cd.Policy.load(POLICY)
     for name, floor, tag in (("node", NODE_FLOOR, "-alpine"), ("python", PY_FLOOR, "-slim")):
         assert policy.images[name]["floor"] is not None
-        below = floor[:2] + [floor[2] - 1] if floor[2] else [floor[0], floor[1] - 1, 9]
         assert policy.check_ref(name, f"{dotted(floor)}{tag}", False) is None
-        assert "below the minimum" in policy.check_ref(name, f"{dotted(below)}{tag}", False)
+        assert "below the minimum" in policy.check_ref(name, f"{dotted(below(floor))}{tag}", False)
 
 
 @pytest.mark.parametrize(
@@ -326,7 +347,7 @@ def policy():
         (f"node:{dotted(NODE_FLOOR)}-alpine3.22", True), (f"node:{NODE_FLOOR[0] + 1}.0.0-bookworm-slim", True),
         (NODE_BELOW, False), ("node:22", False), ("node:22.23", False), ("node:23-alpine", False),
         ("node:22.5.0-alpine", False), ("node:lts-alpine", False), (f"node:{dotted(NODE_FLOOR)}-alpine-evil", False),
-        (PYTHON, True), ("python:3.13.1-slim-bookworm", True),
+        (PYTHON, True), (f"python:{PY_FLOOR[0]}.{PY_FLOOR[1] + 2}.1-slim-bookworm", True),
         ("python:3.12-slim", False), ("python:3.12.4", False), ("python:3.12.4-alpine", False), ("python:3.9.2-slim", False),
         ("nginx:alpine", True), ("nginx:1.27-alpine", True), ("docker.io/library/nginx:alpine", True),
         ("nginx:latest", False), ("nginx:1.27", False),

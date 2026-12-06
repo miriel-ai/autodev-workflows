@@ -206,14 +206,21 @@ reject ("simplify your Dockerfile"), never a pass. Rejected:
 - parser directives: `# syntax=`, `# escape=`, and any `# name=value` comment before the first
   instruction (the default Dockerfile frontend is the only one supported);
 - heredocs and any other `<<` in `RUN`, `COPY`, `ADD`; `ONBUILD`; unknown instructions;
-- control characters, non-LF line breaks, and lines ending in a doubled backslash;
+- anything that is not ASCII (any byte >= 0x80, including a BOM or a non-breaking space), any
+  control character other than tab and LF (CR only inside CRLF), lines ending in a doubled
+  backslash, and a backslash followed by spaces or tabs at the end of a line (a line
+  continues only when its last byte is the backslash);
 - a `FROM` that is not `FROM [--platform=<literal>] IMAGE [AS name]` with one unquoted
   `[registry/]name[:tag][@digest]` image. `--platform` takes a literal only
   (`--platform=linux/amd64`; `$BUILDPLATFORM` is rejected). The image may use `$NAME` or
   `${NAME}` only for an `ARG` declared before the first `FROM` with a plain literal
   default (no quotes, no expansions); the builder-set platform ARGs never qualify;
 - `COPY`/`ADD --from=` and `RUN --mount=...from=` operands that are not a literal
-  stage name, stage index or image, and any quoted flag word.
+  stage name, stage index or image. Every leading `--` word on `FROM`, `COPY`, `ADD` and `RUN`
+  must be exactly `--lowercase-name=value`, with no space, quote or backslash in the value,
+  and a word that would become such a flag once Docker removes quotes or backslashes is
+  rejected too. That also rejects boolean flags such as `COPY --link` (use a plain
+  `--name=value` form or drop the flag).
 
 Every image left after parsing, `FROM` and `--from` operands alike, must be on the
 allowlist. Stage references (including forward ones in `--from`) and `scratch` are
