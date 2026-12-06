@@ -249,8 +249,37 @@ classes found so far, one line each:
 - Digests: a digest-pinned reference is accepted as its own pin, and the checker cannot
   tell which version the digest is.
 
-The enforcing gate is the post-build check of the resolved base image (MIR-2836), not this
-checker. Do not rely on it to keep a banned image out.
+The enforcing gate is the post-build check of the resolved base image
+(`scripts/check_resolved_base.py`, below), not this checker. Do not rely on it to keep a banned
+image out.
+
+#### `scripts/check_resolved_base.py` (the enforcing post-build gate, MIR-2836)
+
+Run after `docker buildx build` (with `pull: true` and provenance on), on an image pushed
+untagged by digest and before it is tagged:
+
+```bash
+docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Provenance}}' > provenance.json
+docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Image}}'      > image.json
+python -m pip install "pyyaml>=6"   # the checker's only dependency
+python scripts/check_resolved_base.py --provenance provenance.json --image image.json
+```
+
+It reads the base images BuildKit actually resolved (every `FROM` stage and `--from` image,
+from the provenance) and judges each with the same `Policy` as the pre-check, so the
+build-arg and parser tricks the pre-check cannot see are caught. Every platform of the image
+needs its own provenance that passes; missing provenance, provenance with no docker image,
+and an unreadable platform list all fail closed. Platform keys are compared exactly as buildx
+prints them (no aliasing: `linux/arm/v8` and `linux/arm64` are different platforms); a
+single-platform image needs exactly one provenance. Image inputs other than docker registry
+images (`pkg:oci`) fail the build, since the gate cannot judge them.
+
+**Run it from a clone of this repo at a release tag, never from the checkout it judges**
+(whoever controls the build controls the checkout). The apps-repo workflow in
+`miriel-ai/miriel-infra` (`deploy/miriel-apps-scaffold/`) clones `v1` into `$RUNNER_TEMP`
+and runs the script from there. It first ships in the release after v1.3.0 (which added
+`check-dockerfile.yml`); a caller that clones an older `v1` finds no script and fails closed, so
+release this repo and move `v1` before merging callers that depend on it.
 
 To bump the policy: edit `policy/base-images.yml` (raise a floor, widen a
 `tag_pattern`, add an image), increment `version`, and run `pytest`. The tests derive their
