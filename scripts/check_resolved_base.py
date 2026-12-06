@@ -105,12 +105,38 @@ def check_one(doc: object, policy: cd.Policy) -> tuple[list[str], list[str]]:
     return problems, accepted
 
 
+_ARCH_ALIASES = {"x86_64": "amd64", "x86-64": "amd64", "aarch64": "arm64", "armhf": "arm", "armel": "arm"}
+
+
+def normalize_platform(os_: str, arch: str, variant: str = "") -> str:
+    """os/arch[/variant] in containerd's canonical form, so the same platform spelled two ways
+    (linux/arm vs linux/arm/v7, linux/arm64 vs linux/arm64/v8) compares equal."""
+    os_, arch, variant = os_.lower(), _ARCH_ALIASES.get(arch.lower(), arch.lower()), variant.lower()
+    if variant.isdigit():
+        variant = "v" + variant
+    if arch == "arm" and variant == "v8":
+        arch, variant = "arm64", ""
+    elif arch == "arm64" and variant == "v8":
+        variant = ""
+    elif arch == "amd64" and variant == "v1":
+        variant = ""
+    elif arch == "arm" and variant == "":
+        variant = "v7"
+    return "/".join(p for p in (os_, arch, variant) if p)
+
+
+def _normalize_key(key: str) -> str:
+    parts = key.split("/")
+    return normalize_platform(parts[0], parts[1], parts[2] if len(parts) > 2 else "")
+
+
 def image_platforms(image: object) -> list[str]:
     """The platforms of the image: the keys of a multi-platform map, else the one image config's."""
     if _is_platform_map(image):
-        return sorted(image)  # type: ignore[arg-type]
+        return sorted({_normalize_key(k) for k in image})  # type: ignore[attr-defined]
     if isinstance(image, dict) and isinstance(image.get("os"), str) and isinstance(image.get("architecture"), str):
-        return [f"{image['os']}/{image['architecture']}"]
+        variant = image.get("variant")
+        return [normalize_platform(image["os"], image["architecture"], variant if isinstance(variant, str) else "")]
     raise ValueError("the image description names no platform")
 
 
@@ -121,16 +147,17 @@ def check_build(provenance: object, image: object, policy: cd.Policy) -> tuple[l
     except ValueError as exc:
         return [f"cannot tell which platforms the image has: {exc}"], []
     if _is_platform_map(provenance):
-        per_platform = dict(provenance)  # type: ignore[arg-type]
+        per_platform = [(_normalize_key(k), v) for k, v in provenance.items()]  # type: ignore[attr-defined]
     elif len(platforms) == 1:
-        per_platform = {platforms[0]: provenance}
+        per_platform = [(platforms[0], provenance)]
     else:
         return [f"the image has {len(platforms)} platforms ({', '.join(platforms)}) but the provenance is not per platform"], []
     problems, accepted = [], []
+    have = {platform for platform, _ in per_platform}
     for platform in platforms:
-        if platform not in per_platform:
+        if platform not in have:
             problems.append(f"{platform}: the image has this platform but no provenance for it")
-    for platform, doc in per_platform.items():
+    for platform, doc in per_platform:
         sub_problems, sub_accepted = check_one(doc, policy)
         problems += [f"{platform}: {p}" for p in sub_problems]
         accepted += sub_accepted

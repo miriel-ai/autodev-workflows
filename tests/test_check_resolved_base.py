@@ -194,3 +194,36 @@ def test_the_script_runs_from_any_directory_the_way_a_workflow_runs_it(tmp_path)
             cwd=tmp_path, capture_output=True, text=True,
         )
         assert done.returncode == expected, done.stderr
+
+
+# ---- platform spelling: variants, and the same platform written two ways
+
+ARM_V7 = {"architecture": "arm", "os": "linux", "variant": "v7"}
+
+
+@pytest.mark.parametrize("key", ["linux/arm/v7", "linux/arm"], ids=["explicit-variant", "default-variant"])
+def test_a_single_arm_v7_image_matches_its_provenance_key(tmp_path, key):
+    assert run(tmp_path, {key: GOOD}, ARM_V7) == 0
+    assert run(tmp_path, GOOD, ARM_V7) == 0  # unkeyed provenance for a single-platform image
+
+
+def test_arm_v7_provenance_does_not_cover_a_different_variant(tmp_path, capsys):
+    assert run(tmp_path, {"linux/arm/v6": GOOD}, ARM_V7) == 1
+    assert "linux/arm/v7: the image has this platform but no provenance for it" in capsys.readouterr().err
+
+
+def test_a_multi_platform_map_with_variants_needs_each_variant(tmp_path, capsys):
+    image = {"linux/amd64": {}, "linux/arm/v6": {}, "linux/arm/v7": {}}
+    assert run(tmp_path, {"linux/amd64": GOOD, "linux/arm/v6": GOOD, "linux/arm/v7": GOOD}, image) == 0
+    # v6 and v7 are different platforms: one cannot stand in for the other
+    assert run(tmp_path, {"linux/amd64": GOOD, "linux/arm/v7": GOOD, "linux/arm64": GOOD}, image) == 1
+    assert "linux/arm/v6" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "image_platform,prov_key",
+    [("linux/arm64/v8", "linux/arm64"), ("linux/arm64", "linux/arm64/v8"), ("linux/amd64/v1", "linux/amd64")],
+)
+def test_equivalent_spellings_of_one_platform_match(tmp_path, image_platform, prov_key):
+    image = {image_platform: {}, "linux/s390x": {}}
+    assert run(tmp_path, {prov_key: GOOD, "linux/s390x": GOOD}, image) == 0
