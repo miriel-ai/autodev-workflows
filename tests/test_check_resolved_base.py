@@ -1,0 +1,181 @@
+"""Fixtures for check_resolved_base.py, the post-build base-image gate.
+
+The gate reads the provenance BuildKit recorded, so it is exercised with provenance documents in
+the shape 'docker buildx imagetools inspect --format {{json .Provenance}}' prints (captured from
+buildx 0.39: SLSA.buildDefinition.resolvedDependencies, purls like
+pkg:docker/<name>[@tag][?digest=...&platform=...]). It runs against the real
+policy/base-images.yml, so emptying the policy fails the allowed cases.
+"""
+import json
+from pathlib import Path
+
+import pytest
+
+import check_dockerfile as cd
+import check_resolved_base as gate
+
+ROOT = Path(__file__).resolve().parent.parent
+POLICY = cd.Policy.load(ROOT / "policy/base-images.yml")
+SHA = "sha256:" + "ab" * 32
+AMD64, ARM64 = "linux/amd64", "linux/arm64"
+IMAGE_ONE = {"architecture": "amd64", "os": "linux", "config": {}}
+IMAGE_TWO = {AMD64: {"architecture": "amd64", "os": "linux"}, ARM64: {"architecture": "arm64", "os": "linux"}}
+
+
+def prov(*uris):
+    deps = [{"uri": u, "digest": {"sha256": "ab" * 32}} for u in uris]
+    return {"SLSA": {"buildDefinition": {"resolvedDependencies": deps}}}
+
+
+def run(tmp_path, provenance, image=IMAGE_ONE, policy=None):
+    p, i = tmp_path / "provenance.json", tmp_path / "image.json"
+    for path, doc in ((p, provenance), (i, image)):
+        path.write_text(doc if isinstance(doc, str) else json.dumps(doc))
+    args = ["--provenance", str(p), "--image", str(i)]
+    if policy:
+        args += ["--policy", str(policy)]
+    return gate.main(args)
+
+
+ALLOWED = [
+    "pkg:docker/node@22.23.5-alpine?platform=linux%2Famd64",
+    "pkg:docker/node@22.23.4-slim?platform=linux%2Famd64",
+    "pkg:docker/python@3.12.4-slim?platform=linux%2Famd64",
+    "pkg:docker/nginx@alpine?platform=linux%2Famd64",
+    "pkg:docker/nginxinc/nginx-unprivileged@alpine?platform=linux%2Famd64",
+    f"pkg:docker/node?digest={SHA}&platform=linux%2Famd64",  # a digest pin is the pin, as in the pre-check
+    f"pkg:docker/node@22.23.5-alpine?digest={SHA}&platform=linux%2Famd64",
+    "pkg:docker/docker.io/library/node@22.23.5-alpine",
+]
+REJECTED = [
+    ("pkg:docker/php@8.2-apache?platform=linux%2Famd64", "banned"),
+    ("pkg:docker/wordpress@6-php8.2", "banned"),
+    ("pkg:docker/node@22.23.3-alpine?platform=linux%2Famd64", "below the minimum"),
+    ("pkg:docker/node@22-alpine?platform=linux%2Famd64", "not an allowed tag"),
+    ("pkg:docker/node@latest?platform=linux%2Famd64", "not an allowed tag"),
+    ("pkg:docker/node?platform=linux%2Famd64", "no tag"),
+    ("pkg:docker/python@3.10.9-slim", "below the minimum"),
+    ("pkg:docker/ubuntu@24.04", "not an allowed base image"),
+    ("pkg:docker/quay.io/someone/node@22.23.5-alpine", "not an allowed base image"),
+    ("pkg:docker/ghcr.io/library/node@22.23.5-alpine", "not an allowed base image"),
+    ("pkg:docker/nginx@latest", "not an allowed tag"),
+]
+
+
+@pytest.mark.parametrize("uri", ALLOWED)
+def test_an_allowed_resolved_base_passes(tmp_path, uri):
+    assert run(tmp_path, prov(uri)) == 0
+
+
+@pytest.mark.parametrize("uri,why", REJECTED)
+def test_an_off_policy_resolved_base_fails(tmp_path, capsys, uri, why):
+    assert run(tmp_path, prov(uri)) == 1
+    assert why in capsys.readouterr().err
+
+
+def test_every_stage_is_checked_not_only_the_last(tmp_path):
+    assert run(tmp_path, prov("pkg:docker/php@8.2-apache", "pkg:docker/nginx@alpine")) == 1
+    assert run(tmp_path, prov("pkg:docker/nginx@alpine", "pkg:docker/php@8.2-apache")) == 1
+
+
+def test_the_v0_2_materials_shape_is_read_too(tmp_path):
+    ok = {"SLSA": {"materials": [{"uri": "pkg:docker/node@22.23.5-alpine", "digest": {"sha256": "ab" * 32}}]}}
+    bad = {"SLSA": {"materials": [{"uri": "pkg:docker/php@8.2-apache", "digest": {"sha256": "ab" * 32}}]}}
+    assert run(tmp_path, ok) == 0
+    assert run(tmp_path, bad) == 1
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {},
+        None,
+        [],
+        "",
+        "not json",
+        {"SLSA": {}},
+        {"SLSA": {"buildDefinition": {"externalParameters": {}}}},
+        {"SLSA": {"runDetails": {"metadata": {"buildkit_completeness": {"resolvedDependencies": False}}}}},
+    ],
+    ids=["empty-object", "null", "empty-list", "empty-file", "not-json", "slsa-empty", "no-materials", "completeness-flag"],
+)
+def test_missing_provenance_fails_closed(tmp_path, capsys, doc):
+    assert run(tmp_path, doc if isinstance(doc, str) else json.dumps(doc)) == 1
+    assert capsys.readouterr().err
+
+
+def test_a_missing_file_fails_closed(tmp_path):
+    img = tmp_path / "image.json"
+    img.write_text(json.dumps(IMAGE_ONE))
+    assert gate.main(["--provenance", str(tmp_path / "nope.json"), "--image", str(img)]) == 1
+
+
+def test_provenance_with_no_docker_image_fails_closed(tmp_path, capsys):
+    # A build FROM scratch resolves no base; nothing to verify, so nothing is let through.
+    assert run(tmp_path, prov("https://github.com/acme/repo.git#abc")) == 1
+    assert "no docker base image" in capsys.readouterr().err
+
+
+# ---- platforms: every platform of the image needs its own passing provenance
+
+GOOD, BAD = prov("pkg:docker/nginx@alpine"), prov("pkg:docker/php@8.2-apache")
+
+
+def test_every_platform_with_good_provenance_passes(tmp_path):
+    assert run(tmp_path, {AMD64: GOOD, ARM64: GOOD}, IMAGE_TWO) == 0
+
+
+@pytest.mark.parametrize("missing", [{}, None, {"SLSA": {}}, prov("https://example.com/x")], ids=["empty", "null", "slsa-empty", "no-docker"])
+def test_a_valid_platform_cannot_mask_one_without_provenance(tmp_path, capsys, missing):
+    assert run(tmp_path, {AMD64: GOOD, ARM64: missing}, IMAGE_TWO) == 1
+    assert ARM64 in capsys.readouterr().err
+
+
+def test_a_valid_platform_cannot_mask_a_bad_one(tmp_path, capsys):
+    assert run(tmp_path, {AMD64: GOOD, ARM64: BAD}, IMAGE_TWO) == 1
+    assert ARM64 in capsys.readouterr().err
+
+
+def test_a_platform_the_provenance_omits_entirely_fails(tmp_path, capsys):
+    assert run(tmp_path, {AMD64: GOOD}, IMAGE_TWO) == 1
+    assert "linux/arm64: the image has this platform but no provenance for it" in capsys.readouterr().err
+
+
+def test_unkeyed_provenance_cannot_cover_a_multi_platform_image(tmp_path, capsys):
+    assert run(tmp_path, GOOD, IMAGE_TWO) == 1
+    assert "not per platform" in capsys.readouterr().err
+
+
+def test_a_single_platform_image_accepts_keyed_provenance_too(tmp_path):
+    assert run(tmp_path, {AMD64: GOOD}, IMAGE_ONE) == 0
+
+
+@pytest.mark.parametrize("image", [{}, None, "", {"foo": "bar"}], ids=["empty", "null", "empty-file", "no-platform"])
+def test_an_unreadable_image_description_fails_closed(tmp_path, capsys, image):
+    assert run(tmp_path, GOOD, image if isinstance(image, str) else json.dumps(image)) == 1
+    assert capsys.readouterr().err
+
+
+# ---- the CLI contract
+
+def test_a_bad_policy_is_a_usage_error(tmp_path):
+    bad = tmp_path / "policy.yml"
+    bad.write_text("images: []\n")
+    assert run(tmp_path, GOOD, policy=bad) == 2
+    assert run(tmp_path, GOOD, policy=tmp_path / "missing.yml") == 2
+
+
+ARG_OVERRIDE = """\
+ARG BASE=nginxinc/nginx-unprivileged:alpine
+FROM $BASE
+EXPOSE 8080
+"""
+
+
+def test_a_dockerfile_that_reads_clean_but_resolves_off_policy_fails_the_gate(tmp_path, capsys):
+    # The text names an allowed image (an ARG default), so the Dockerfile pre-check passes it;
+    # a build arg swaps the base at build time and BuildKit's provenance records what it pulled.
+    problems, _ = cd.check_text(ARG_OVERRIDE, POLICY)
+    assert problems == []
+    assert run(tmp_path, prov("pkg:docker/php@8.2-apache?platform=linux%2Famd64")) == 1
+    assert "php" in capsys.readouterr().err

@@ -249,8 +249,32 @@ classes found so far, one line each:
 - Digests: a digest-pinned reference is accepted as its own pin, and the checker cannot
   tell which version the digest is.
 
-The enforcing gate is the post-build check of the resolved base image (MIR-2836), not this
-checker. Do not rely on it to keep a banned image out.
+The enforcing gate is the post-build check of the resolved base image
+(`check_resolved_base.py`, below), not this checker. Do not rely on it to keep a banned
+image out.
+
+#### `check_resolved_base.py` (the enforcing post-build gate, MIR-2836)
+
+Run after `docker buildx build` (with `pull: true` and provenance on), on an image pushed
+untagged by digest and before it is tagged:
+
+```bash
+docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Provenance}}' > provenance.json
+docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Image}}'      > image.json
+python check_resolved_base.py --provenance provenance.json --image image.json
+```
+
+It reads the base images BuildKit actually resolved (every `FROM` stage and `--from` image,
+from the provenance) and judges each with the same `Policy` as the pre-check, so the
+build-arg and parser tricks the pre-check cannot see are caught. Every platform of the image
+needs its own provenance that passes; missing provenance, provenance with no docker image,
+and an unreadable platform list all fail closed.
+
+**Run it from a clone of this repo at a release tag, never from the checkout it judges**
+(whoever controls the build controls the checkout). The apps-repo workflow in
+`miriel-ai/miriel-infra` (`deploy/miriel-apps-scaffold/`) clones `v1` into `$RUNNER_TEMP`
+and runs the script from there. It first ships in the release after the one that added
+`check-dockerfile.yml`; a caller that clones an older `v1` finds no script and fails closed.
 
 To bump the policy: edit `policy/base-images.yml` (raise a floor, widen a
 `tag_pattern`, add an image), increment `version`, and run `pytest`. The tests derive their
