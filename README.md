@@ -192,6 +192,18 @@ allowlist: each entry names an image, a `tag_pattern` regex and an optional
 message. Today: node >= 22.23.4, python >= 3.11 slim, nginx alpine and
 `nginxinc/nginx-unprivileged` alpine. PHP is banned outright.
 
+**Alpine release for node (MIR-2903).** Amazon Inspector's ECR scanning supports Alpine
+3.22, 3.23 and 3.24 only ([supported
+operating systems](https://docs.aws.amazon.com/inspector/latest/user/supported.html), "Amazon
+ECR scanning"). The plain `node:26-alpine` / `node:26.14.0-alpine` tags currently resolve to
+Alpine 3.25, so an image built on them comes back `UNSUPPORTED_IMAGE` and the scan gate cannot
+judge it. New apps default to `node:26.14.0-alpine3.24`; the allowlist accepts that tag, any
+`node:X.Y.Z-alpine3.NN` tag, and an `@sha256:` digest of it (for example the multi-arch index
+`sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f`). The plain `-alpine`
+tag is still accepted (running it is fine, it is only unscannable); the policy's examples and
+`guidance` steer agents to the 3.24 tag. When Inspector lists Alpine 3.25, return to the plain
+tag.
+
 **Pinning.** node and python must pin the full patch version
 (`node:22.23.4-alpine`); a floating tag such as `node:22-alpine3.20` fails with "pin the
 patch version", because it can resolve to an old release. A reference with an
@@ -282,7 +294,7 @@ and runs the script from there. It first ships in the release after v1.3.0 (whic
 release this repo and move `v1` before merging callers that depend on it.
 
 To bump the policy: edit `policy/base-images.yml` (raise a floor, widen a
-`tag_pattern`, add an image), increment `version`, and run `pytest`. The tests derive their
+`tag_pattern`, add an image, change the examples), increment `version`, and run `pytest`. The tests derive their
 node and python versions from the policy floors, so a floor bump needs no test
 edits; a new image or tag shape needs a row in the `ALLOWED`/`REJECTED` tables (and
 the tag matrix at the bottom) in `tests/test_check_dockerfile.py`. The change reaches

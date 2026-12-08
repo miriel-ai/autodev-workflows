@@ -67,6 +67,8 @@ RUN --mount=type=cache,target=/tmp,from=build true
 ALLOWED = {
     "node-alpine": f'FROM {NODE}\nCMD ["node", "server.js"]\n',
     "node-newer-slim": f"FROM {NODE_NEWER}\n",
+    "node-alpine324-tag": 'FROM node:26.14.0-alpine3.24\nCMD ["node", "server.js"]\n',
+    "node-alpine324-digest": f"FROM node:26.14.0-alpine3.24@{SHA}\nFROM docker.io/library/node@{SHA}\n",
     "node-docker-io": f"FROM docker.io/library/{NODE_NEWER}\n",
     "python-slim": f"FROM {PYTHON}\nRUN pip install flask\n",
     "python-slim-bookworm": f"FROM python:{PY_FLOOR[0]}.{PY_FLOOR[1] + 1}.1-slim-bookworm\n",
@@ -292,6 +294,15 @@ def test_real_policy_shape():
         assert "below the minimum" in policy.check_ref(name, f"{dotted(below(floor))}{tag}", False)
 
 
+def test_node_examples_default_to_the_inspector_supported_alpine():
+    # MIR-2903: plain -alpine is Alpine 3.25, which Amazon Inspector cannot scan.
+    spec = next(i for i in yaml.safe_load(POLICY.read_text())["images"] if i["name"] == "node")
+    assert spec["examples"][0] == "26.14.0-alpine3.24"
+    assert "3.25" in spec["guidance"] and "Inspector" in spec["guidance"]
+    policy = cd.Policy.load(POLICY)
+    assert all(policy.check_ref("node", tag, False) is None for tag in spec["examples"])
+
+
 @pytest.mark.parametrize(
     "content",
     ["", "# only a comment\n", "version: 1\n", "version: 1\nimages: []\n", "images:\n  - name: node\n    tag_pattern: '.*'\n", "- just\n- a list\n"],
@@ -345,7 +356,9 @@ def policy():
     "ref,ok",
     [
         (NODE, True), (f"node:{dotted(NODE_FLOOR)}", True), (NODE_NEWER, True),
-        (f"node:{dotted(NODE_FLOOR)}-alpine3.22", True), (f"node:{NODE_FLOOR[0] + 1}.0.0-bookworm-slim", True),
+        (f"node:{dotted(NODE_FLOOR)}-alpine3.22", True),
+        ("node:26.14.0-alpine3.24", True), ("node:26.14.0-alpine", True), ("node:26.14.0-alpine3.24-evil", False),
+        ("node:26-alpine3.24", False), ("node:26.14.0-alpine3.24@" + SHA, True), ("node@" + SHA, True), (f"node:{NODE_FLOOR[0] + 1}.0.0-bookworm-slim", True),
         (NODE_BELOW, False), ("node:22", False), ("node:22.23", False), ("node:23-alpine", False),
         ("node:22.5.0-alpine", False), ("node:lts-alpine", False), (f"node:{dotted(NODE_FLOOR)}-alpine-evil", False),
         (PYTHON, True), (f"python:{PY_FLOOR[0]}.{PY_FLOOR[1] + 2}.1-slim-bookworm", True),

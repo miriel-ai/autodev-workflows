@@ -15,6 +15,17 @@
 # separate, later step.) The build should still pull fresh (pull: true) so
 # floating nginx tags are current. A digest pin through an ECR mirror is later.
 #
+# Alpine release (MIR-2903): Amazon Inspector's ECR scanning supports Alpine
+# 3.22, 3.23 and 3.24 only
+# (https://docs.aws.amazon.com/inspector/latest/user/supported.html, "Amazon ECR
+# scanning"). The plain node:<version>-alpine tag currently resolves to Alpine
+# 3.25, so an image built on it scans as UNSUPPORTED_IMAGE and the scan gate is
+# blind to it. Generated apps therefore default to the Alpine 3.24 tag
+# (node:26.14.0-alpine3.24, or its @sha256: digest) until Inspector lists 3.25;
+# then return to the plain -alpine tag. The allowlist still accepts the plain
+# -alpine tag (it is not unsafe to run, only unscannable), so this is guidance
+# in the examples and notes, not a rejection.
+#
 # Entry fields:
 #   name         Image repository, Docker Hub spelling without registry or
 #                library/ (so node, nginxinc/nginx-unprivileged). The checker maps
@@ -25,21 +36,32 @@
 #   min_version  Optional floor, MAJOR[.MINOR[.PATCH]], compared with the captured
 #                version as a number tuple.
 #   examples     Tags shown in rejection messages to say what is allowed.
+#   guidance     Optional. One-paragraph advice shown to the agents that write
+#                Dockerfiles (the kickoff prompts in miriel-infra). Not read by
+#                the checker.
 #   notes        Why the entry exists. Not read by the checker.
 #
 # To bump a floor or add an image: edit this file, raise version by one, update the
 # version constants and fixture tables at the top of tests/test_check_dockerfile.py,
 # and run pytest. See "Base-image policy" in the README.
-version: 1
+version: 2
 
 images:
   - name: node
     tag_pattern: '(?P<version>\d+\.\d+\.\d+)(?:-(?:alpine(?:\d+\.\d+)?|slim|bookworm|bookworm-slim|trixie|trixie-slim))?'
     min_version: "22.23.4"
-    examples: ["22.23.4-alpine", "24.1.0-slim"]
+    examples: ["26.14.0-alpine3.24", "24.1.0-slim"]
+    guidance: >-
+      Use the alpine3.24 variant (node:26.14.0-alpine3.24): the plain -alpine
+      tag currently resolves to Alpine 3.25, which Amazon Inspector cannot scan
+      (UNSUPPORTED_IMAGE), so the scan gate could not judge the image.
     notes: >-
       22.23.3 shipped the pre-fix CA roots; 22.23.4 is the first release with
-      the corrected bundle.
+      the corrected bundle. Alpine 3.24 is the newest Alpine Inspector supports
+      (3.22-3.24); plain -alpine is Alpine 3.25 until Inspector lists it (see
+      "Alpine release" above). The exact node:26.14.0-alpine3.24 tag exists on
+      Docker Hub (multi-arch index digest
+      sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f).
 
   - name: python
     tag_pattern: '(?P<version>\d+\.\d+\.\d+)-slim(?:-(?:bookworm|trixie))?'
