@@ -1,0 +1,134 @@
+# gitleaks.yml — org-wide secret-leak gate (MIR-2703).
+#
+# Runs the free, MIT-licensed gitleaks binary (pinned version + checksum, see
+# scripts/install-gitleaks.sh) over the commits a PR, merge group, or push adds.
+# It does NOT use gitleaks/gitleaks-action, which needs a paid licence for
+# organizations. Findings and paths are always redacted on CI surfaces; the job
+# fails on any finding. See docs/gitleaks.md for the allowlist format, the org
+# ruleset and rollback.
+#
+# One file, three ways to run it:
+#   * as an org-ruleset "required workflow" (fires on pull_request and merge_group),
+#   * called from a repo's own workflow:
+#       jobs:
+#         gitleaks:
+#           permissions: { contents: read }
+#           uses: miriel-ai/autodev-workflows/.github/workflows/gitleaks.yml@v1
+#   * directly in this repo.
+#
+# What gets scanned follows the event:
+#   pull_request                  base..head of the PR (base-controlled policy)
+#   merge_group                   base_sha..head_sha of the queue group (base-controlled policy)
+#   push (default branch only)    before..after of the push
+#   schedule / workflow_dispatch  all locally fetched refs (branches and tags)
+#
+# The scanned repository and the scan tooling are checked out into separate
+# sibling directories (repo/ and tooling/), and the scripts must come from the
+# immutable commit SHA of THIS workflow file (job.workflow_sha; no mutable
+# branch fallback).
+
+name: Gitleaks secret scan
+
+on:
+  pull_request:
+  merge_group:
+  push:
+  schedule:
+    - cron: "17 5 * * 1" # weekly full-history scan, Mondays 05:17 UTC
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Pushes only matter on the default branch; PRs and merge_group cover merges.
+    if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch
+    steps:
+      - name: Check out the repository (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify immutable workflow identity
+        shell: bash
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$WORKFLOW_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || \
+             ! [[ "$WORKFLOW_SHA" =~ ^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$ ]]; then
+            echo "::error::Immutable workflow identity missing or invalid (repository='$WORKFLOW_REPO', sha='$WORKFLOW_SHA'); refusing mutable fallback."
+            exit 2
+          fi
+
+      - name: Check out the scan scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: tooling
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Verify tooling provenance and install gitleaks
+        shell: bash
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -L "$GITHUB_WORKSPACE/tooling" ] || [ ! -d "$GITHUB_WORKSPACE/tooling/.git" ]; then
+            echo "::error::Tooling checkout path is not an isolated git directory."
+            exit 2
+          fi
+          actual_sha="$(git -C "$GITHUB_WORKSPACE/tooling" rev-parse HEAD)"
+          if [ "${actual_sha,,}" != "${WORKFLOW_SHA,,}" ]; then
+            echo "::error::Tooling checkout HEAD ($actual_sha) does not match workflow SHA ($WORKFLOW_SHA)."
+            exit 2
+          fi
+          bash "$GITHUB_WORKSPACE/tooling/scripts/install-gitleaks.sh" "$RUNNER_TEMP/gitleaks-bin"
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+
+      - name: Scan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request)
+              args=(--mode pr --base "$PR_BASE_SHA" --head "$PR_HEAD_SHA" --candidate "$PUSH_AFTER_SHA") ;;
+            merge_group)
+              args=(--mode pr --base "$MG_BASE_SHA" --head "$MG_HEAD_SHA") ;;
+            push)
+              args=(--mode push --base "$PUSH_BEFORE_SHA" --head "$PUSH_AFTER_SHA") ;;
+            schedule|workflow_dispatch)
+              args=(--mode full) ;;
+            *)
+              echo "gitleaks: unsupported event '$EVENT_NAME'" >&2; exit 2 ;;
+          esac
+          bash "$GITHUB_WORKSPACE/tooling/scripts/gitleaks-scan.sh" "${args[@]}" \
+            --repo "$GITHUB_WORKSPACE/repo" \
+            --report "$RUNNER_TEMP/gitleaks-report.json"
+
+      - name: Upload the redacted report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gitleaks-report
+          path: ${{ runner.temp }}/gitleaks-report.json
+          if-no-files-found: ignore
+          retention-days: 14
