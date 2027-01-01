@@ -301,6 +301,26 @@ the tag matrix at the bottom) in `tests/test_check_dockerfile.py`. The change re
 callers when the `v1` tag is moved; callers pinned to a `v1.x.y` tag keep the old
 policy until they bump.
 
+### `gitleaks.yml`
+
+Secret-leak gate: runs the free gitleaks binary (pinned version +
+checksum, always `--redact`, with values and file paths redacted on CI surfaces)
+over a PR's or merge-queue group's commits, a push to the default branch, or
+locally fetched branch/tag history (weekly / manual), and fails on any finding.
+Meant to be required org-wide via a repository ruleset, and callable from any repo:
+
+```yaml
+jobs:
+  gitleaks:
+    permissions:
+      contents: read
+    uses: miriel-ai/autodev-workflows/.github/workflows/gitleaks.yml@v1
+```
+
+A repo can keep an optional `.gitleaks.toml` for known test fixtures. Allowlist format,
+the ruleset settings (evaluate, active, rollback) and the install steps are in
+[`docs/gitleaks.md`](docs/gitleaks.md).
+
 ## Versioning
 
 Pin to the moving major tag:
@@ -321,7 +341,8 @@ deploy-controller now renders that surface (every routed host — dashboard,
 `-api`, `-anor`) and posts it **server-side via its GitHub App, for every
 org**. There is nothing left for a calling repo to mirror, so the workflow has
 been retired. Only workflows that *must* run in the caller's own CI (the ECR
-tag cleanup, the Tol Galen release and the Dockerfile check above) live in this public repo.
+tag cleanup, the Tol Galen release, the Dockerfile check and the gitleaks
+secret scan above) live in this public repo.
 
 ## Full model
 
